@@ -107,4 +107,14 @@ openidea-code check src/app.ts src/time/date.ts --no-errors-only
 - Read `incomplete` / `status` fields. When analysis is still running, call again; do not
   report partial results as complete.
 - Run `check` on the files you changed before you report the work as done.
+- A rename preview does not always find a name clash: with jdtls, renaming a method to the
+  name of another method with the same parameters previews as `ok`. Search for the new name
+  (`symbol`, `text`) before you rename, and build after.
+- `affects.usages` can count files, not usages. Use `refs` (`total`) for the usage count.
+- `imports` and `format` follow the language server's defaults (jdtls merges five or more
+  imports into `.*`), not the project's formatter. Run the project's own formatter after them.
+- A Java project's daemon runs jdtls, which compiles into the build's output folder
+  (`target/classes`). Do not run `mvn clean` or a Maven build in the same folder at the same
+  time: build a copy, or stop the daemon first.
+- A call that fails as a tool (`ok: false`, `applied: false`) still exits 0: read the JSON.
 - The tools change files inside the project only, and never `.git`.
