@@ -109,8 +109,9 @@ openidea-code check src/app.ts src/time/date.ts --no-errors-only
   report partial results as complete.
 - Run `check` on the files you changed before you report the work as done.
 - `rename` refuses a new name that a declaration beside the symbol already has (same class,
-  module or file; overloads with other parameters are allowed). It does not see clashes with
-  inherited members or other scopes: build after a rename.
+  module or file; overloads with other parameters are allowed), and for a method, one that a
+  project supertype or subtype declares with the same parameters (it would override or be
+  overridden). It does not check library types such as `java.lang.Object`: build after a rename.
 - `affects.usages` can count files, not usages. Use `refs` (`total`) for the usage count.
 - `imports` and `format` follow the language server's defaults (jdtls merges five or more
   imports into `.*`), not the project's formatter. Run the project's own formatter after them.

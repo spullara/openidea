@@ -511,35 +511,110 @@ impl File<'_> {
     /// name `new_name` and is the same sort of symbol, described; `None` without one or an outline.
     async fn clash(&self, pos: Pos, new_name: &str) -> Option<String> {
         let (path, at) = self.definition(pos).await.unwrap_or_else(|| (self.path.to_path_buf(), pos));
-        let project = self.call.project().clone();
-        let _transient;
-        let doc = if super::same_file(&path, self.path) {
-            self.doc
-        } else {
-            let (p, opened) = (project.clone(), path.clone());
-            let id = self.call.host.blocking(move || Ok(p.documents.open(&opened)?.id)).await.ok()?;
-            _transient = CloseDocument(project, Some(id));
-            id
-        };
+        let (doc, _close) = self.document(&path).await?;
         let host = self.call.host();
         let outline = crate::ops::doc::doc_outline(&host, self.call.window(), doc).await.ok()?;
-        let (siblings, own) = siblings_of(&outline, at)?;
+        let (siblings, own, parent) = siblings_of(&outline, at, None)?;
         let symbol = &siblings[own];
         let sort = family(symbol.kind)?;
+        let others = siblings.iter().enumerate().filter(|(i, _)| *i != own).map(|(_, s)| s);
+        if let Some(other) = self.clashing(others, symbol, sort, new_name) {
+            let kind = format!("{:?}", other.kind).to_lowercase();
+            let line = other.selection_range.start.line + 1;
+            return Some(format!(
+                "{} already declares the {kind} {} at line {line}",
+                self.call.display(&path),
+                other.name
+            ));
+        }
+        let parent = parent.filter(|p| sort == Family::Callable && p.kind.is_type_like())?;
+        self.inherited_clash(doc, parent.selection_range.start, symbol, new_name).await
+    }
+
+    /// The first of `others` that `symbol` renamed to `new_name` would clash with.
+    fn clashing<'a>(
+        &self,
+        mut others: impl Iterator<Item = &'a ide_core::OutlineItem>,
+        symbol: &ide_core::OutlineItem,
+        sort: Family,
+        new_name: &str,
+    ) -> Option<&'a ide_core::OutlineItem> {
         let overloads = OVERLOADING_LANGUAGES.contains(&self.language.as_str());
-        let other = siblings.iter().enumerate().find(|(i, s)| {
-            *i != own
-                && base_name(&s.name) == new_name
+        others.find(|s| {
+            base_name(&s.name) == new_name
                 && family(s.kind) == Some(sort)
                 && !(overloads && sort == Family::Callable && params(symbol) != params(s))
-        })?;
-        let kind = format!("{:?}", other.1.kind).to_lowercase();
-        Some(format!(
-            "{} already declares the {kind} {} at line {}",
-            self.call.display(&path),
-            other.1.name,
-            other.1.selection_range.start.line + 1
-        ))
+        })
+    }
+
+    /// A method with the new name and the same parameters in a supertype or a subtype of the class
+    /// at `pos` in `doc`: the renamed method would override it, or it would override the renamed one.
+    /// Types outside the project (libraries, the JDK) have no outline here and are not checked.
+    async fn inherited_clash(
+        &self,
+        doc: DocId,
+        pos: Pos,
+        symbol: &ide_core::OutlineItem,
+        new_name: &str,
+    ) -> Option<String> {
+        use ide_lsp::types::HierarchyDirection;
+        const MAX_TYPES: usize = 50;
+        let host = self.call.host();
+        let window = self.call.window();
+        let levels = |doc: DocId, pos: Pos, direction: HierarchyDirection| {
+            let host = host.clone();
+            async move {
+                let request = crate::mcp::tool::request_id();
+                crate::ops::lsp::lsp_type_hierarchy(&host, window, request, doc, pos, direction)
+                    .await
+                    .unwrap_or_default()
+            }
+        };
+        for (direction, relation) in
+            [(HierarchyDirection::Incoming, "supertype"), (HierarchyDirection::Outgoing, "subtype")]
+        {
+            let mut queue: std::collections::VecDeque<_> = levels(doc, pos, direction).await.into();
+            let mut seen: Vec<(PathBuf, Pos)> = Vec::new();
+            while let Some(item) = queue.pop_front() {
+                if item.uri.is_some() || seen.len() >= MAX_TYPES {
+                    continue;
+                }
+                let (path, at) = (item.path.0.clone(), item.selection_range.start);
+                if seen.contains(&(path.clone(), at)) {
+                    continue;
+                }
+                seen.push((path.clone(), at));
+                let Some((type_doc, _close)) = self.document(&path).await else { continue };
+                let outline = crate::ops::doc::doc_outline(&host, window, type_doc).await.unwrap_or_default();
+                if let Some((types, i, _)) = siblings_of(&outline, at, None)
+                    && let Some(other) = self.clashing(types[i].children.iter(), symbol, Family::Callable, new_name)
+                {
+                    return Some(format!(
+                        "the {relation} {} declares the method {} at {}:{}",
+                        types[i].name,
+                        other.name,
+                        self.call.display(&path),
+                        other.selection_range.start.line + 1
+                    ));
+                }
+                queue.extend(levels(type_doc, at, direction).await);
+            }
+        }
+        None
+    }
+
+    /// The document of `path`: this file's, or one opened until the guard drops.
+    async fn document(&self, path: &Path) -> Option<(DocId, CloseDocument)> {
+        let project = self.call.project().clone();
+        if super::same_file(path, self.path) {
+            return Some((self.doc, CloseDocument(project, None)));
+        }
+        if let Some(open) = project.documents.by_path(path) {
+            return Some((open, CloseDocument(project, None)));
+        }
+        let (p, opened) = (project.clone(), path.to_path_buf());
+        let id = self.call.host.blocking(move || Ok(p.documents.open(&opened)?.id)).await.ok()?;
+        Some((id, CloseDocument(project, Some(id))))
     }
 
     /// Positions of `name` as an identifier (outside comments and strings when a grammar knows them).
@@ -590,15 +665,19 @@ fn params(item: &ide_core::OutlineItem) -> Option<String> {
     from(&item.name).or_else(|| item.detail.as_deref().and_then(from))
 }
 
-/// The declarations beside the one whose name is at `pos`, and its index among them.
-fn siblings_of(items: &[ide_core::OutlineItem], pos: Pos) -> Option<(&[ide_core::OutlineItem], usize)> {
+/// The declarations beside the one whose name is at `pos`, its index among them, and their container.
+fn siblings_of<'a>(
+    items: &'a [ide_core::OutlineItem],
+    pos: Pos,
+    parent: Option<&'a ide_core::OutlineItem>,
+) -> Option<(&'a [ide_core::OutlineItem], usize, Option<&'a ide_core::OutlineItem>)> {
     for (i, item) in items.iter().enumerate() {
         if item.selection_range.start <= pos && pos <= item.selection_range.end {
-            return Some((items, i));
+            return Some((items, i, parent));
         }
         if item.range.start <= pos
             && pos <= item.range.end
-            && let Some(found) = siblings_of(&item.children, pos)
+            && let Some(found) = siblings_of(&item.children, pos, Some(item))
         {
             return Some(found);
         }
