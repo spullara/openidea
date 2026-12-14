@@ -491,8 +491,11 @@ fn reply_of(result: Result<String, IdeError>) -> Value {
 
 fn finish(reply: Value, pretty: bool) -> Result<i32, Failure> {
     if reply["ok"].as_bool() == Some(true) {
-        print_output(reply["output"].as_str().unwrap_or(""), pretty);
-        Ok(0)
+        let output = reply["output"].as_str().unwrap_or("");
+        print_output(output, pretty);
+        // A tool that answers `ok: false` (a refused rename) prints why on stdout; still a failure.
+        let refused = serde_json::from_str::<Value>(output).is_ok_and(|v| v["ok"] == false);
+        Ok(if refused { 1 } else { 0 })
     } else {
         Err(Failure::Tool(reply["error"].as_str().unwrap_or("the call failed").to_owned()))
     }

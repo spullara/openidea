@@ -63,7 +63,8 @@ The project is `-C <dir>`, else the Git root above the current folder. Paths are
   (`--paths 'src/**' --paths '!**/test/**'`).
 - `-` as a value reads stdin. `call <tool> '<json>'` passes raw JSON arguments.
 - Output is the tool's JSON (or text) on stdout; `--pretty` indents it. Errors go to stderr with
-  exit code 1 (2 for a bad command line).
+  exit code 1 (2 for a bad command line). A result with `ok: false` (a refused rename, with
+  `candidates`, `conflicts` or an `error.hint`) is printed on stdout and also exits 1.
 
 ## Workflows
 
@@ -116,5 +117,4 @@ openidea-code check src/app.ts src/time/date.ts --no-errors-only
 - A Java project's daemon runs jdtls, which compiles into the build's output folder
   (`target/classes`). Do not run `mvn clean` or a Maven build in the same folder at the same
   time: build a copy, or stop the daemon first.
-- A call that fails as a tool (`ok: false`, `applied: false`) still exits 0: read the JSON.
 - The tools change files inside the project only, and never `.git`.
