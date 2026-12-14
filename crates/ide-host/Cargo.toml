@@ -9,6 +9,10 @@ license.workspace = true
 name = "openidea-server"
 path = "src/bin/server.rs"
 
+[[bin]]
+name = "openidea-code"
+path = "src/bin/openidea-code.rs"
+
 [dependencies]
 aho-corasick = "1"
 encoding_rs.workspace = true

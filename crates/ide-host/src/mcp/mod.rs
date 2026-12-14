@@ -2,6 +2,7 @@
 mod automations;
 mod background;
 mod check;
+pub mod cli;
 mod database;
 mod debug;
 mod devcontainer;

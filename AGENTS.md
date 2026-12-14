@@ -21,7 +21,8 @@ and metrics; `DESIGN.md` and `PRODUCT.md` describe the design system and who the
   exporting `activate()` registered in `src/features/index.ts`.
 - `languages/<id>.toml` — language definitions (detection, comments, LSP, DAP).
 - `crates/ide-host` — the `openidea-server` binary for remote development and the
-  `openidea-plugin` CLI (plugin starter templates live in its `templates.rs`).
+  `openidea-plugin` CLI (plugin starter templates live in its `templates.rs`), and the
+  `openidea-code` CLI: the MCP search, code insight and refactoring tools from a shell (`mcp/cli.rs`).
 - `wit/` — plugin interface definitions; `plugins/` — sample and bundled plugins.
   Plugin docs: `plugins/README.md`, `plugins/themes.md`.
 - `java/` — JDT LS extension bundles (`java-usages`, `kotlin-bridge`) and the patched
@@ -110,7 +111,8 @@ has the full checklist.
 
 Shared agent skills live in `.agents/skills/` (`.claude/skills/` links to them):
 `pr` prepares a pull request — checks to run, evidence for the kind of change, description;
-`verify` drives the running app through Tauri MCP and captures screenshot evidence.
+`verify` drives the running app through Tauri MCP and captures screenshot evidence;
+`openidea-code` searches and refactors code (references, rename, file moves) with the IDE's engine.
 
 ## Commands
 
