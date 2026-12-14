@@ -288,6 +288,13 @@ targetIndex, or narrow the call with a contextSnippet that shows the one you mea
         let hint = format!("'{}' is not a valid identifier for {}.", req.new_name, file.language);
         return Ok(RenameResult::failed("new_name_invalid", hint).with_symbol(symbol));
     }
+    // Not every server refuses a clash itself (jdtls renames into a duplicate method).
+    if let Some(description) = file.clash(pos, &req.new_name).await {
+        let hint = "The new name clashes with a declaration next to the symbol, and nothing changed. Choose another \
+newName.";
+        let conflicts = Some(vec![Conflict { description }]);
+        return Ok(RenameResult { conflicts, ..RenameResult::failed("conflicts_found", hint) }.with_symbol(symbol));
+    }
     let host = call.host();
     let window = call.window();
     match crate::ops::lsp::lsp_prepare_rename(&host, window, doc, pos).await {
@@ -500,6 +507,41 @@ impl File<'_> {
         None
     }
 
+    /// A declaration beside the symbol at `pos` (in the same class, module or file) that already has the
+    /// name `new_name` and is the same sort of symbol, described; `None` without one or an outline.
+    async fn clash(&self, pos: Pos, new_name: &str) -> Option<String> {
+        let (path, at) = self.definition(pos).await.unwrap_or_else(|| (self.path.to_path_buf(), pos));
+        let project = self.call.project().clone();
+        let _transient;
+        let doc = if super::same_file(&path, self.path) {
+            self.doc
+        } else {
+            let (p, opened) = (project.clone(), path.clone());
+            let id = self.call.host.blocking(move || Ok(p.documents.open(&opened)?.id)).await.ok()?;
+            _transient = CloseDocument(project, Some(id));
+            id
+        };
+        let host = self.call.host();
+        let outline = crate::ops::doc::doc_outline(&host, self.call.window(), doc).await.ok()?;
+        let (siblings, own) = siblings_of(&outline, at)?;
+        let symbol = &siblings[own];
+        let sort = family(symbol.kind)?;
+        let overloads = OVERLOADING_LANGUAGES.contains(&self.language.as_str());
+        let other = siblings.iter().enumerate().find(|(i, s)| {
+            *i != own
+                && base_name(&s.name) == new_name
+                && family(s.kind) == Some(sort)
+                && !(overloads && sort == Family::Callable && params(symbol) != params(s))
+        })?;
+        let kind = format!("{:?}", other.1.kind).to_lowercase();
+        Some(format!(
+            "{} already declares the {kind} {} at line {}",
+            self.call.display(&path),
+            other.1.name,
+            other.1.selection_range.start.line + 1
+        ))
+    }
+
     /// Positions of `name` as an identifier (outside comments and strings when a grammar knows them).
     async fn identifiers(&self, name: &str) -> Vec<Pos> {
         let host = self.call.host();
@@ -508,6 +550,60 @@ impl File<'_> {
             _ => word_positions(self.text, name),
         }
     }
+}
+
+/// Languages where methods of one name may differ by their parameters.
+const OVERLOADING_LANGUAGES: &[&str] = &["java", "kotlin", "scala", "csharp", "cpp", "objective-cpp", "swift", "dart"];
+
+/// Sorts of symbols whose names clash with each other: a Java field may share a method's name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Callable,
+    Type,
+    Value,
+    Module,
+}
+
+fn family(kind: ide_core::SymbolKind) -> Option<Family> {
+    use ide_core::SymbolKind as K;
+    Some(match kind {
+        K::Function | K::Method | K::Constructor => Family::Callable,
+        K::Class | K::Interface | K::Struct | K::Enum | K::Trait | K::TypeAlias => Family::Type,
+        K::Field | K::Property | K::Variable | K::Constant | K::EnumMember => Family::Value,
+        K::Module | K::Namespace | K::Package => Family::Module,
+        _ => return None,
+    })
+}
+
+/// An outline name without the parameter list some servers add (jdtls: `run(String, int)`).
+fn base_name(name: &str) -> &str {
+    name.split('(').next().unwrap_or(name).trim()
+}
+
+/// The parameter list of a callable, from its outline name or detail, without spaces.
+fn params(item: &ide_core::OutlineItem) -> Option<String> {
+    let from = |s: &str| {
+        let start = s.find('(')?;
+        let end = start + s[start..].find(')')?;
+        Some(s[start..=end].chars().filter(|c| !c.is_whitespace()).collect())
+    };
+    from(&item.name).or_else(|| item.detail.as_deref().and_then(from))
+}
+
+/// The declarations beside the one whose name is at `pos`, and its index among them.
+fn siblings_of(items: &[ide_core::OutlineItem], pos: Pos) -> Option<(&[ide_core::OutlineItem], usize)> {
+    for (i, item) in items.iter().enumerate() {
+        if item.selection_range.start <= pos && pos <= item.selection_range.end {
+            return Some((items, i));
+        }
+        if item.range.start <= pos
+            && pos <= item.range.end
+            && let Some(found) = siblings_of(&item.children, pos)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// The symbol the caller pointed at, or why the tool cannot tell which one it is.

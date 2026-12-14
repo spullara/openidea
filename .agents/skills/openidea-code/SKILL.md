@@ -108,9 +108,9 @@ openidea-code check src/app.ts src/time/date.ts --no-errors-only
 - Read `incomplete` / `status` fields. When analysis is still running, call again; do not
   report partial results as complete.
 - Run `check` on the files you changed before you report the work as done.
-- A rename preview does not always find a name clash: with jdtls, renaming a method to the
-  name of another method with the same parameters previews as `ok`. Search for the new name
-  (`symbol`, `text`) before you rename, and build after.
+- `rename` refuses a new name that a declaration beside the symbol already has (same class,
+  module or file; overloads with other parameters are allowed). It does not see clashes with
+  inherited members or other scopes: build after a rename.
 - `affects.usages` can count files, not usages. Use `refs` (`total`) for the usage count.
 - `imports` and `format` follow the language server's defaults (jdtls merges five or more
   imports into `.*`), not the project's formatter. Run the project's own formatter after them.
