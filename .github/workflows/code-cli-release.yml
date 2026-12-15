@@ -38,7 +38,13 @@ jobs:
           gh release create "$TAG" --target "$GITHUB_SHA" --title "openidea-code ${TAG#code-cli-}" --notes "$(cat <<'EOF'
           The OpenIDEA search, code insight and refactoring tools from a shell.
 
-          Install (macOS or Linux):
+          Install with Homebrew (macOS or Linux), once the tap has this version:
+
+          ```sh
+          brew install spullara/tap/openidea-code
+          ```
+
+          Or download it:
 
           ```sh
           os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/'); arch=$(uname -m | sed 's/arm64/aarch64/')

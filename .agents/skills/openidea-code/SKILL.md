@@ -10,7 +10,8 @@ app. It opens the project, its index and its language servers in a headless back
 
 ## Set up
 
-1. Get the binary. Use the one on `PATH` if there is one. Else install the latest release
+1. Get the binary. Use the one on `PATH` if there is one. Else install it with Homebrew
+   (`brew install spullara/tap/openidea-code`), or download the latest release
    (macOS or Linux, x86_64 or aarch64):
 
    ```sh
