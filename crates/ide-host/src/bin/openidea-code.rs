@@ -34,6 +34,13 @@ const ALIASES: &[(&str, &str)] = &[
     ("tree", "list_directory_tree"),
 ];
 
+/// The release's version (the release build sets it from its `code-cli-v*` tag), else the
+/// workspace's, marked as a development build.
+const VERSION: &str = match option_env!("OPENIDEA_CODE_VERSION") {
+    Some(version) => version,
+    None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
+
 /// Minutes a daemon waits for a call before it exits.
 const DEFAULT_IDLE_MINUTES: u64 = 30;
 
@@ -93,7 +100,7 @@ fn run(args: Vec<String>) -> Result<i32, Failure> {
                 return Ok(0);
             }
             "--version" => {
-                println!("openidea-code {}", env!("CARGO_PKG_VERSION"));
+                println!("openidea-code {VERSION}");
                 return Ok(0);
             }
             _ => break,

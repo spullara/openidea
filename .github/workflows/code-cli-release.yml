@@ -96,6 +96,7 @@ jobs:
         run: |
           # musl-tools only ships `musl-gcc`; cc-rs would look for `<arch>-linux-musl-gcc`.
           if [ "$RUNNER_OS" = Linux ]; then export "CC_${TARGET//-/_}=musl-gcc"; fi
+          export OPENIDEA_CODE_VERSION="${TAG#code-cli-v}"
           cargo build --profile "$PROFILE" --locked -p ide-host --bin openidea-code --target "$TARGET"
           mkdir -p out && cp "${CARGO_TARGET_DIR:-target}/$TARGET/$PROFILE/openidea-code" out/
       # Developer ID signature with the hardened runtime, then notarization, so Gatekeeper
