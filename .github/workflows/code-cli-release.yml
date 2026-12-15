@@ -22,6 +22,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   TAG: ${{ inputs.tag || github.ref_name }}
+  PROFILE: release-cli
 
 jobs:
   release:
@@ -77,8 +78,15 @@ jobs:
         with: { persist-credentials: false }
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with: { targets: "${{ matrix.target }}" }
+      # Hosted runners start empty: restore the dependencies' build from the Actions cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment != 'self-hosted'
         with: { key: "code-cli-${{ matrix.target }}", cache-on-failure: true }
+      # Our own Mac keeps its build between runs, outside the checkout (which `git clean` empties),
+      # so a release recompiles only what changed.
+      - name: Persistent target folder
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$HOME/.cache/openidea-code-release/target" >> "$GITHUB_ENV"
       - name: musl toolchain
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -88,7 +96,8 @@ jobs:
         run: |
           # musl-tools only ships `musl-gcc`; cc-rs would look for `<arch>-linux-musl-gcc`.
           if [ "$RUNNER_OS" = Linux ]; then export "CC_${TARGET//-/_}=musl-gcc"; fi
-          cargo build --release --locked -p ide-host --bin openidea-code --target "$TARGET"
+          cargo build --profile "$PROFILE" --locked -p ide-host --bin openidea-code --target "$TARGET"
+          mkdir -p out && cp "${CARGO_TARGET_DIR:-target}/$TARGET/$PROFILE/openidea-code" out/
       # Developer ID signature with the hardened runtime, then notarization, so Gatekeeper
       # accepts a downloaded binary. Without the secrets the binary stays unsigned.
       - name: Sign and notarize
@@ -129,7 +138,7 @@ jobs:
             echo "::error::APPLE_CERTIFICATE holds no Developer ID Application identity"
             exit 1
           fi
-          binary="target/$TARGET/release/openidea-code"
+          binary=out/openidea-code
           codesign --force --timestamp --options runtime --keychain "$keychain" \
             --entitlements crates/ide-host/openidea-code.entitlements --sign "$identity" "$binary"
           codesign --verify --strict --verbose=2 "$binary"
@@ -160,13 +169,13 @@ jobs:
               ;;
           esac
       - name: Smoke test
-        run: target/${{ matrix.target }}/release/openidea-code --version
+        run: out/openidea-code --version
       - name: Package
         env:
           ASSET: openidea-code-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
         run: |
           mkdir -p dist
-          tar -czf "dist/$ASSET" -C "target/${{ matrix.target }}/release" openidea-code
+          tar -czf "dist/$ASSET" -C out openidea-code
           cd dist && if command -v sha256sum >/dev/null; then sha256sum "$ASSET"; else shasum -a 256 "$ASSET"; fi > "$ASSET.sha256"
       - uses: actions/upload-artifact@v4
         with:
