@@ -10,8 +10,18 @@ app. It opens the project, its index and its language servers in a headless back
 
 ## Set up
 
-1. Get the binary. In this repository: `cargo build -p ide-host --bin openidea-code`, then use
-   `target/debug/openidea-code` (or put it on `PATH`). Elsewhere: use the one on `PATH`.
+1. Get the binary. Use the one on `PATH` if there is one. Else install the latest release
+   (macOS or Linux, x86_64 or aarch64):
+
+   ```sh
+   tag=$(gh release list -R spullara/openidea --json tagName -q '[.[].tagName | select(startswith("code-cli-v"))][0]')
+   os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/'); arch=$(uname -m | sed 's/arm64/aarch64/')
+   mkdir -p ~/.local/bin && gh release download "$tag" -R spullara/openidea \
+     -p "openidea-code-$os-$arch.tar.gz" -O - | tar xz -C ~/.local/bin
+   ```
+
+   In this repository you can also build it: `cargo build -p ide-host --bin openidea-code`,
+   then use `target/debug/openidea-code`.
 2. Start the project's daemon once per session. It keeps the index and the language servers warm,
    so later calls take milliseconds instead of a cold start:
 
