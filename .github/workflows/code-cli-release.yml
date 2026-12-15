@@ -100,67 +100,56 @@ jobs:
           mkdir -p out && cp "${CARGO_TARGET_DIR:-target}/$TARGET/$PROFILE/openidea-code" out/
       # Developer ID signature with the hardened runtime, then notarization, so Gatekeeper
       # accepts a downloaded binary. Without the secrets the binary stays unsigned.
+      # rcodesign signs from the .p12 itself: the runner is a shared Mac, and changing its
+      # keychains disturbed the runner and its neighbour.
       - name: Sign and notarize
         if: runner.os == 'macOS'
         env:
-          TARGET: ${{ matrix.target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          RCODESIGN: apple-codesign-0.29.0-aarch64-apple-darwin
+          RCODESIGN_SHA256: d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a
         run: |
           if [ -z "$APPLE_CERTIFICATE" ]; then
             echo "::warning::APPLE_CERTIFICATE is not set: the macOS binary is not signed"
             exit 0
           fi
-          # A name of its own per run: a run that died may have left its keychain registered.
-          keychain="$RUNNER_TEMP/signing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.keychain-db"
-          keychain_password=$(openssl rand -hex 16)
-          # The runner is a person's Mac, and the runner itself uses the keychain: the signing
-          # keychain stays out of the user's search list and is deleted whatever happens.
-          cleanup() {
-            security delete-keychain "$keychain" 2>/dev/null || true
-            rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notarize.zip" "$RUNNER_TEMP/DeveloperIDG2CA.cer"
-          }
-          trap cleanup EXIT
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
-          echo "Creating the signing keychain"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          echo "Importing the certificate"
-          security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
-          echo "Allowing codesign to use the key"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
-          # Apple's public intermediate, so the chain builds without the user's keychains.
-          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
-          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" -t cert >/dev/null || true
-          identity=${APPLE_SIGNING_IDENTITY:-$(security find-identity -v -p codesigning "$keychain" \
-            | grep -m1 'Developer ID Application' | sed -E 's/.*"(.*)"/\1/')}
-          if [ -z "$identity" ]; then
-            echo "::error::APPLE_CERTIFICATE holds no Developer ID Application identity"
-            exit 1
-          fi
+          work="$RUNNER_TEMP/signing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$work"
+          trap 'rm -rf "$work"' EXIT
+          umask 077
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$work/certificate.p12"
+          # PEM for rcodesign, which cannot open a .p12 with modern (AES) encryption.
+          openssl pkcs12 -in "$work/certificate.p12" -passin env:APPLE_CERTIFICATE_PASSWORD \
+            -nodes -out "$work/identity.pem"
+          echo "Installing rcodesign"
+          curl -fsSL -o "$work/rcodesign.tar.gz" \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/$RCODESIGN.tar.gz"
+          echo "$RCODESIGN_SHA256  $work/rcodesign.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$work/rcodesign.tar.gz" -C "$work" --strip-components 1
           binary=out/openidea-code
-          echo "Signing as $identity"
-          codesign --force --timestamp --options runtime --keychain "$keychain" \
-            --entitlements crates/ide-host/openidea-code.entitlements --sign "$identity" "$binary"
+          echo "Signing"
+          "$work/rcodesign" sign --pem-file "$work/identity.pem" \
+            --for-notarization --code-signature-flags runtime \
+            --entitlements-xml-file crates/ide-host/openidea-code.entitlements "$binary"
           codesign --verify --strict --verbose=2 "$binary"
+          team=$(codesign -dv "$binary" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+          echo "Signed for team $team"
           if [ -z "$APPLE_ID" ]; then
             echo "::warning::APPLE_ID is not set: the macOS binary is signed but not notarized"
             exit 0
           fi
-          # The team in the identity ("Developer ID Application: Name (TEAMID)") is public.
-          certificate_team=$(echo "$identity" | sed -nE 's/.*\(([A-Z0-9]{10})\)$/\1/p')
-          if [ -n "$certificate_team" ] && [ "$certificate_team" != "$APPLE_TEAM_ID" ]; then
-            echo "::error::APPLE_TEAM_ID is not the certificate's team, $certificate_team"
+          if [ "$team" != "$APPLE_TEAM_ID" ]; then
+            echo "::error::APPLE_TEAM_ID is not the certificate's team, $team"
             exit 1
           fi
           # A bare binary cannot hold a stapled ticket: Gatekeeper looks it up online.
-          ditto -c -k --keepParent "$binary" "$RUNNER_TEMP/notarize.zip"
-          result=$(xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --apple-id "$APPLE_ID" \
+          echo "Notarizing"
+          ditto -c -k --keepParent "$binary" "$work/notarize.zip"
+          result=$(xcrun notarytool submit "$work/notarize.zip" --apple-id "$APPLE_ID" \
             --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --output-format json)
           echo "$result"
           case "$result" in
