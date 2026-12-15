@@ -117,12 +117,11 @@ jobs:
           fi
           keychain="$RUNNER_TEMP/signing.keychain-db"
           keychain_password=$(openssl rand -hex 16)
-          # The runner is a person's Mac: leave its keychains as they were, whatever happens.
-          original=$(security list-keychains -d user | sed -E 's/^ *"(.*)"$/\1/')
+          # The runner is a person's Mac, and the runner itself uses the keychain: the signing
+          # keychain stays out of the user's search list and is deleted whatever happens.
           cleanup() {
-            printf '%s\n' "$original" | tr '\n' '\0' | xargs -0 security list-keychains -d user -s
             security delete-keychain "$keychain" 2>/dev/null || true
-            rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notarize.zip"
+            rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notarize.zip" "$RUNNER_TEMP/DeveloperIDG2CA.cer"
           }
           trap cleanup EXIT
           echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
@@ -131,7 +130,9 @@ jobs:
           security unlock-keychain -p "$keychain_password" "$keychain"
           security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
-          printf '%s\n' "$keychain" "$original" | tr '\n' '\0' | xargs -0 security list-keychains -d user -s
+          # Apple's public intermediate, so the chain builds without the user's keychains.
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" -t cert >/dev/null || true
           identity=${APPLE_SIGNING_IDENTITY:-$(security find-identity -v -p codesigning "$keychain" \
             | grep -m1 'Developer ID Application' | sed -E 's/.*"(.*)"/\1/')}
           if [ -z "$identity" ]; then
