@@ -45,8 +45,8 @@ jobs:
           curl -fsSL "https://github.com/${{ github.repository }}/releases/download/${{ env.TAG }}/openidea-code-$os-$arch.tar.gz" | tar xz -C ~/.local/bin
           ```
 
-          The binaries are not signed: on macOS, a binary downloaded with a browser needs
-          `xattr -d com.apple.quarantine openidea-code` first (curl does not set the flag).
+          The macOS binaries are signed with a Developer ID and notarized when the repository
+          has the Apple secrets; the build log warns when they are not.
           Language servers come from `~/.openidea`, shared with `openidea-server`.
           EOF
           )"
@@ -83,6 +83,57 @@ jobs:
           # musl-tools only ships `musl-gcc`; cc-rs would look for `<arch>-linux-musl-gcc`.
           if [ "$RUNNER_OS" = Linux ]; then export "CC_${TARGET//-/_}=musl-gcc"; fi
           cargo build --release --locked -p ide-host --bin openidea-code --target "$TARGET"
+      # Developer ID signature with the hardened runtime, then notarization, so Gatekeeper
+      # accepts a downloaded binary. Without the secrets the binary stays unsigned.
+      - name: Sign and notarize
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "::warning::APPLE_CERTIFICATE is not set: the macOS binary is not signed"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 16)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          identity=${APPLE_SIGNING_IDENTITY:-$(security find-identity -v -p codesigning "$keychain" \
+            | grep -m1 'Developer ID Application' | sed -E 's/.*"(.*)"/\1/')}
+          if [ -z "$identity" ]; then
+            echo "::error::APPLE_CERTIFICATE holds no Developer ID Application identity"
+            exit 1
+          fi
+          binary="target/$TARGET/release/openidea-code"
+          codesign --force --timestamp --options runtime \
+            --entitlements crates/ide-host/openidea-code.entitlements --sign "$identity" "$binary"
+          codesign --verify --strict --verbose=2 "$binary"
+          if [ -z "$APPLE_ID" ]; then
+            echo "::warning::APPLE_ID is not set: the macOS binary is signed but not notarized"
+            exit 0
+          fi
+          # A bare binary cannot hold a stapled ticket: Gatekeeper looks it up online.
+          ditto -c -k --keepParent "$binary" "$RUNNER_TEMP/notarize.zip"
+          result=$(xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --output-format json)
+          echo "$result"
+          if [ "$(echo "$result" | jq -r .status)" != Accepted ]; then
+            xcrun notarytool log "$(echo "$result" | jq -r .id)" --apple-id "$APPLE_ID" \
+              --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+            exit 1
+          fi
       - name: Smoke test
         if: runner.os == 'Linux' || matrix.arch == 'aarch64'
         run: target/${{ matrix.target }}/release/openidea-code --version
