@@ -130,6 +130,12 @@ jobs:
             echo "::warning::APPLE_ID is not set: the macOS binary is signed but not notarized"
             exit 0
           fi
+          # The team in the identity ("Developer ID Application: Name (TEAMID)") is public.
+          certificate_team=$(echo "$identity" | sed -nE 's/.*\(([A-Z0-9]{10})\)$/\1/p')
+          if [ -n "$certificate_team" ] && [ "$certificate_team" != "$APPLE_TEAM_ID" ]; then
+            echo "::error::APPLE_TEAM_ID is not the certificate's team, $certificate_team"
+            exit 1
+          fi
           # A bare binary cannot hold a stapled ticket: Gatekeeper looks it up online.
           ditto -c -k --keepParent "$binary" "$RUNNER_TEMP/notarize.zip"
           result=$(xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --apple-id "$APPLE_ID" \
