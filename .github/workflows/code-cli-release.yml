@@ -109,7 +109,7 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }} # optional: the certificate's team is used
           SIGNER_ARCHIVE: apple-codesign-0.29.0-aarch64-apple-darwin
           SIGNER_SHA256: d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a
         run: |
@@ -150,10 +150,11 @@ jobs:
           APPLE_ID=$(printf '%s' "$APPLE_ID" | tr -d '[:space:]')
           APPLE_PASSWORD=$(printf '%s' "$APPLE_PASSWORD" | tr -d '[:space:]')
           APPLE_TEAM_ID=$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')
-          if [ "$team" != "$APPLE_TEAM_ID" ]; then
-            echo "::error::APPLE_TEAM_ID (${#APPLE_TEAM_ID} characters) is not the certificate's team, $team"
-            exit 1
+          # The team is public and the certificate names it: notarize for that team.
+          if [ -n "$APPLE_TEAM_ID" ] && [ "$team" != "$APPLE_TEAM_ID" ]; then
+            echo "::warning::APPLE_TEAM_ID is not the certificate's team; notarizing for $team"
           fi
+          APPLE_TEAM_ID=$team
           # A bare binary cannot hold a stapled ticket: Gatekeeper looks it up online.
           echo "Notarizing"
           ditto -c -k --keepParent "$binary" "$work/notarize.zip"
