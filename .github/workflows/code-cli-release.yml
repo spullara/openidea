@@ -122,9 +122,13 @@ jobs:
           trap 'rm -rf "$work"' EXIT
           umask 077
           echo "$APPLE_CERTIFICATE" | base64 --decode > "$work/certificate.p12"
-          # PEM for rcodesign, which cannot open a .p12 with modern (AES) encryption.
-          openssl pkcs12 -in "$work/certificate.p12" -passin env:APPLE_CERTIFICATE_PASSWORD \
-            -nodes -out "$work/identity.pem"
+          # PEM for rcodesign, which cannot open a .p12 with modern (AES) encryption. Keychain
+          # Access exports with RC2 instead, which OpenSSL 3 reads only with -legacy.
+          if ! openssl pkcs12 -in "$work/certificate.p12" -passin env:APPLE_CERTIFICATE_PASSWORD \
+            -nodes -out "$work/identity.pem" 2>/dev/null; then
+            openssl pkcs12 -legacy -in "$work/certificate.p12" -passin env:APPLE_CERTIFICATE_PASSWORD \
+              -nodes -out "$work/identity.pem"
+          fi
           echo "Installing rcodesign"
           curl -fsSL -o "$work/rcodesign.tar.gz" \
             "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/$RCODESIGN.tar.gz"
