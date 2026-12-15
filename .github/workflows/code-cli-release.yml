@@ -146,7 +146,9 @@ jobs:
             echo "::warning::APPLE_ID is not set: the macOS binary is signed but not notarized"
             exit 0
           fi
-          # A pasted secret often ends with a newline.
+          # A secret set from a pipe or a file keeps its trailing newline.
+          APPLE_ID=$(printf '%s' "$APPLE_ID" | tr -d '[:space:]')
+          APPLE_PASSWORD=$(printf '%s' "$APPLE_PASSWORD" | tr -d '[:space:]')
           APPLE_TEAM_ID=$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')
           if [ "$team" != "$APPLE_TEAM_ID" ]; then
             echo "::error::APPLE_TEAM_ID (${#APPLE_TEAM_ID} characters) is not the certificate's team, $team"
