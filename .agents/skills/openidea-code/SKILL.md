@@ -12,7 +12,7 @@ app. It opens the project, its index and its language servers in a headless back
 
 1. Get the binary. Use the one on `PATH` if there is one. Else install it with Homebrew
    (`brew install spullara/tap/openidea-code`), or download the latest release
-   (macOS or Linux, x86_64 or aarch64):
+   (Apple Silicon Mac, or Linux x86_64 or aarch64):
 
    ```sh
    tag=$(gh release list -R spullara/openidea --json tagName -q '[.[].tagName | select(startswith("code-cli-v"))][0]')
