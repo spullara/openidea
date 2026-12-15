@@ -110,8 +110,8 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          RCODESIGN: apple-codesign-0.29.0-aarch64-apple-darwin
-          RCODESIGN_SHA256: d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a
+          SIGNER_ARCHIVE: apple-codesign-0.29.0-aarch64-apple-darwin
+          SIGNER_SHA256: d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a
         run: |
           if [ -z "$APPLE_CERTIFICATE" ]; then
             echo "::warning::APPLE_CERTIFICATE is not set: the macOS binary is not signed"
@@ -131,8 +131,8 @@ jobs:
           fi
           echo "Installing rcodesign"
           curl -fsSL -o "$work/rcodesign.tar.gz" \
-            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/$RCODESIGN.tar.gz"
-          echo "$RCODESIGN_SHA256  $work/rcodesign.tar.gz" | shasum -a 256 -c -
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/$SIGNER_ARCHIVE.tar.gz"
+          echo "$SIGNER_SHA256  $work/rcodesign.tar.gz" | shasum -a 256 -c -
           tar -xzf "$work/rcodesign.tar.gz" -C "$work" --strip-components 1
           binary=out/openidea-code
           echo "Signing"
