@@ -1,6 +1,5 @@
 // Ported from JetBrains intellij-community plugins/mcp-server (mcpserver.toolsets/src/general/PatchToolset.kt, FileToolset.kt), Apache-2.0.
-//! Changing the project and the editor: new files, patches, formatting and imports,
-//! rename, open editors.
+//! Changing the project: new files, patches, formatting and imports, rename.
 //!
 //! Text changes go through the document layer: an open editor's buffer is
 //! patched in place and remains unsaved. Other files are opened transiently,
@@ -11,9 +10,10 @@ mod format;
 mod patch;
 mod rename;
 
-use crate::Project;
-use crate::mcp::tool::{Call, Output, Param, ParamType, Tool};
-use ide_core::event::McpUiRequest;
+use crate::project::Project;
+use crate::project::blocking;
+use crate::tool::{Call, CallTool as Tool, Output, Param, ParamType};
+pub use format::RUFF_ORGANIZE_IMPORTS;
 use ide_core::{DocId, FileEdit, IdeError, IdeResult, Pos, Range, TextEdit, WorkspaceEdit};
 use patch::FileOp;
 use std::fmt::Write as _;
@@ -26,12 +26,11 @@ pub fn tools() -> Vec<Tool> {
         format::reformat_file(),
         format::optimize_imports(),
         rename::rename_refactoring(),
-        open_file_in_editor(),
     ]
 }
 
 /// What tools without a result value answer (JetBrains renders `Unit` so).
-const SUCCESS: &str = "[success]";
+pub const SUCCESS: &str = "[success]";
 
 // --- the document layer ----------------------------------------------------------
 
@@ -42,59 +41,57 @@ fn is_dirty(project: &Project, path: &Path) -> bool {
 
 async fn create_or_replace(call: &Call, path: PathBuf, text: Option<String>, overwrite: bool) -> IdeResult<()> {
     let project = call.project.clone();
-    let edit = call
-        .host
-        .blocking(move || {
-            let mut files = Vec::new();
-            if path.exists() {
-                if !overwrite {
-                    return Err(IdeError::invalid("File already exists"));
-                }
-                if let Some(text) = text {
-                    let info = project.documents.open(&path)?;
-                    let result: IdeResult<()> = (|| {
-                        let snap = project.documents.text_snapshot(info.id)?;
-                        let doc = ide_text::Document::new(&snap.text);
-                        let edits = doc
-                            .diff(&text)
-                            .changes
-                            .into_iter()
-                            .map(|c| TextEdit {
-                                range: Range::new(doc.offset_to_pos(c.from), doc.offset_to_pos(c.to)),
-                                new_text: c.insert,
-                            })
-                            .collect();
-                        files.push(FileEdit::Edit {
-                            path: path.into(),
-                            edits,
-                            version: Some(
-                                i32::try_from(snap.version)
-                                    .map_err(|_| IdeError::invalid("document version is out of range"))?,
-                            ),
-                        });
-                        Ok(())
-                    })();
-                    project.documents.close(info.id);
-                    result?;
-                }
-            } else {
-                files.push(FileEdit::Create { path: path.clone().into(), overwrite: false });
-                if let Some(text) = text {
+    let edit = blocking(move || {
+        let mut files = Vec::new();
+        if path.exists() {
+            if !overwrite {
+                return Err(IdeError::invalid("File already exists"));
+            }
+            if let Some(text) = text {
+                let info = project.documents.open(&path)?;
+                let result: IdeResult<()> = (|| {
+                    let snap = project.documents.text_snapshot(info.id)?;
+                    let doc = ide_text::Document::new(&snap.text);
+                    let edits = doc
+                        .diff(&text)
+                        .changes
+                        .into_iter()
+                        .map(|c| TextEdit {
+                            range: Range::new(doc.offset_to_pos(c.from), doc.offset_to_pos(c.to)),
+                            new_text: c.insert,
+                        })
+                        .collect();
                     files.push(FileEdit::Edit {
                         path: path.into(),
-                        edits: vec![TextEdit { range: Range::point(Pos::new(0, 0)), new_text: text }],
-                        version: None,
+                        edits,
+                        version: Some(
+                            i32::try_from(snap.version)
+                                .map_err(|_| IdeError::invalid("document version is out of range"))?,
+                        ),
                     });
-                }
+                    Ok(())
+                })();
+                project.documents.close(info.id);
+                result?;
             }
-            Ok(WorkspaceEdit { files, preconditions: Vec::new() })
-        })
-        .await?;
+        } else {
+            files.push(FileEdit::Create { path: path.clone().into(), overwrite: false });
+            if let Some(text) = text {
+                files.push(FileEdit::Edit {
+                    path: path.into(),
+                    edits: vec![TextEdit { range: Range::point(Pos::new(0, 0)), new_text: text }],
+                    version: None,
+                });
+            }
+        }
+        Ok(WorkspaceEdit { files, preconditions: Vec::new() })
+    })
+    .await?;
     if edit.files.is_empty() {
         return Ok(());
     }
-    let edit = crate::ops::lsp::prepare_workspace_edit(&call.host, call.window(), edit).await?;
-    crate::ops::lsp::apply_agent_workspace_edit(&call.host, call.window(), edit).await
+    let edit = call.backend().prepare_workspace_edit(edit).await?;
+    call.backend().apply_workspace_edit(edit).await
 }
 
 /// The open document of `path`, or a transient one (`true`: close it after use).
@@ -182,12 +179,11 @@ async fn requested_files(call: &Call) -> IdeResult<Vec<(String, PathBuf)>> {
         call.check_writable(path).await?;
     }
     let (project, paths) = (call.project().clone(), out.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
-    call.host()
-        .blocking(move || {
-            refresh_from_disk(&project, &paths);
-            Ok(())
-        })
-        .await?;
+    blocking(move || {
+        refresh_from_disk(&project, &paths);
+        Ok(())
+    })
+    .await?;
     Ok(out)
 }
 
@@ -299,7 +295,7 @@ Paths must stay inside the project directory.",
 
 /// Applies one operation of a patch; its checks come first, so a failed operation changes nothing.
 async fn apply_op(call: &Call, op: FileOp, notes: &mut Vec<String>) -> IdeResult<()> {
-    let host = call.host();
+    let backend = call.backend().clone();
     let project = call.project().clone();
     match op {
         // Noted by the caller.
@@ -323,8 +319,8 @@ async fn apply_op(call: &Call, op: FileOp, notes: &mut Vec<String>) -> IdeResult
                 files: vec![FileEdit::Delete { path: path.into(), recursive: false }],
                 preconditions: Vec::new(),
             };
-            let edit = crate::ops::lsp::prepare_workspace_edit(&host, call.window(), edit).await?;
-            crate::ops::lsp::apply_agent_workspace_edit(&host, call.window(), edit).await
+            let edit = backend.prepare_workspace_edit(edit).await?;
+            backend.apply_workspace_edit(edit).await
         }
         FileOp::Update { path: first, move_to, hunks, or } => {
             // A plain diff's other names count when its `+++` path does not exist.
@@ -365,49 +361,48 @@ async fn apply_op(call: &Call, op: FileOp, notes: &mut Vec<String>) -> IdeResult
             };
             let shown = call.display(&path);
             let (p, target) = (project.clone(), path.clone());
-            let (mut edit, fuzzy, dirty) = host
-                .blocking(move || {
-                    refresh_from_disk(&p, std::slice::from_ref(&target));
-                    let info = p.documents.open(&target)?;
-                    let result = (|| {
-                        let snap = p.documents.text_snapshot(info.id)?;
-                        let dirty = p.documents.is_dirty(info.id)?;
-                        let applied = patch::apply(&snap.text, &hunks).map_err(IdeError::invalid)?;
-                        let text = ide_text::Document::new(&snap.text);
-                        let edits = text
-                            .diff(&applied.text)
-                            .changes
-                            .into_iter()
-                            .map(|c| TextEdit {
-                                range: Range::new(text.offset_to_pos(c.from), text.offset_to_pos(c.to)),
-                                new_text: c.insert,
-                            })
-                            .collect();
-                        Ok((
-                            WorkspaceEdit {
-                                files: vec![FileEdit::Edit {
-                                    path: target.clone().into(),
-                                    edits,
-                                    version: Some(
-                                        i32::try_from(snap.version)
-                                            .map_err(|_| IdeError::invalid("document version is out of range"))?,
-                                    ),
-                                }],
-                                preconditions: Vec::new(),
-                            },
-                            applied.fuzzy,
-                            dirty,
-                        ))
-                    })();
-                    p.documents.close(info.id);
-                    result
-                })
-                .await?;
+            let (mut edit, fuzzy, dirty) = blocking(move || {
+                refresh_from_disk(&p, std::slice::from_ref(&target));
+                let info = p.documents.open(&target)?;
+                let result = (|| {
+                    let snap = p.documents.text_snapshot(info.id)?;
+                    let dirty = p.documents.is_dirty(info.id)?;
+                    let applied = patch::apply(&snap.text, &hunks).map_err(IdeError::invalid)?;
+                    let text = ide_text::Document::new(&snap.text);
+                    let edits = text
+                        .diff(&applied.text)
+                        .changes
+                        .into_iter()
+                        .map(|c| TextEdit {
+                            range: Range::new(text.offset_to_pos(c.from), text.offset_to_pos(c.to)),
+                            new_text: c.insert,
+                        })
+                        .collect();
+                    Ok((
+                        WorkspaceEdit {
+                            files: vec![FileEdit::Edit {
+                                path: target.clone().into(),
+                                edits,
+                                version: Some(
+                                    i32::try_from(snap.version)
+                                        .map_err(|_| IdeError::invalid("document version is out of range"))?,
+                                ),
+                            }],
+                            preconditions: Vec::new(),
+                        },
+                        applied.fuzzy,
+                        dirty,
+                    ))
+                })();
+                p.documents.close(info.id);
+                result
+            })
+            .await?;
             if let Some(to) = to {
                 edit.files.push(FileEdit::Rename { from: path.into(), to: to.into() });
             }
-            let edit = crate::ops::lsp::prepare_workspace_edit(&host, call.window(), edit).await?;
-            crate::ops::lsp::apply_agent_workspace_edit(&host, call.window(), edit).await?;
+            let edit = backend.prepare_workspace_edit(edit).await?;
+            backend.apply_workspace_edit(edit).await?;
             if dirty {
                 notes.push(format!("{shown}: patched the unsaved editor buffer"));
             }
@@ -417,41 +412,4 @@ async fn apply_op(call: &Call, op: FileOp, notes: &mut Vec<String>) -> IdeResult
             Ok(())
         }
     }
-}
-
-// --- the editor ------------------------------------------------------------------------
-
-fn open_file_in_editor() -> Tool {
-    Tool::new(
-        "open_file_in_editor",
-        "Opens the specified file in the IDE editor.
-Requires a filePath parameter containing the path to the file to open.
-The file path can be absolute or relative to the project root.
-Optionally puts the caret at a 1-based line and column.",
-        |call| async move {
-            call.needs_window()?;
-            let raw = call.str("filePath")?;
-            // Opening shows the file to the user: outside the project the user agrees first.
-            let path = call.resolve_readable(&raw).await?;
-            if !path.is_file() {
-                return Err(IdeError::not_found(format!("File {raw} doesn't exist or can't be opened")));
-            }
-            let positive = |name: &str| -> IdeResult<Option<u32>> {
-                match call.opt_i64(name)? {
-                    None => Ok(None),
-                    Some(n) if n < 1 || n > u32::MAX as i64 => {
-                        Err(IdeError::invalid(format!("`{name}` is 1-based and must be at least 1")))
-                    }
-                    Some(n) => Ok(Some(n as u32)),
-                }
-            };
-            let (line, column) = (positive("line")?, positive("column")?);
-            call.ask(McpUiRequest::OpenFile { path: path.into(), line, column }).await?;
-            Ok(Output::text(SUCCESS))
-        },
-    )
-    .write()
-    .param(Param::required("filePath", ParamType::String, "Path relative to the project root"))
-    .param(Param::optional("line", ParamType::Integer, "1-based line to put the caret on"))
-    .param(Param::optional("column", ParamType::Integer, "1-based column on that line"))
 }

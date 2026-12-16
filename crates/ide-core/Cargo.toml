@@ -23,6 +23,8 @@ sha2 = "0.10"
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+# The cache of the login shell's PATH (`shell_env`).
+dirs.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

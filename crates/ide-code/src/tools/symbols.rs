@@ -1,5 +1,6 @@
 //! Quick Documentation through the project's language services.
-use super::tool::{Call, Output, Param, ParamType, Tool};
+use crate::project::blocking;
+use crate::tool::{Call, CallTool as Tool, Output, Param, ParamType};
 use ide_core::error::ErrorKind;
 use ide_core::{DocId, IdeError, IdeResult, OutlineItem, Pos, Range, RequestId, SymbolKind};
 use ide_lsp::types::{CallHierarchy, GotoKind, HierarchyDirection, HierarchyItem, ReferencesIncomplete};
@@ -30,20 +31,18 @@ async fn get_info(call: Call) -> IdeResult<Output> {
     let col = call.opt_i64("column")?.ok_or_else(|| IdeError::invalid("missing column"))?;
     let project = call.project.clone();
     let p = path.clone();
-    struct Document(std::sync::Arc<crate::Project>, ide_core::DocId);
+    struct Document(std::sync::Arc<crate::project::Project>, ide_core::DocId);
     impl Drop for Document {
         fn drop(&mut self) {
             self.0.documents.close(self.1);
         }
     }
-    let (text, document) = call
-        .host
-        .blocking(move || {
-            let text = project.text_of(&p)?;
-            let doc = project.documents.open(&p)?;
-            Ok((text, Document(project, doc.id)))
-        })
-        .await?;
+    let (text, document) = blocking(move || {
+        let text = project.text_of(&p)?;
+        let doc = project.documents.open(&p)?;
+        Ok((text, Document(project, doc.id)))
+    })
+    .await?;
     let doc = document.1;
     if line < 1 || line > u32::MAX as i64 {
         return Err(IdeError::invalid("line is out of bounds"));
@@ -91,14 +90,12 @@ async fn get_info(call: Call) -> IdeResult<Output> {
     {
         let project = call.project.clone();
         let path = path.clone();
-        let found = call
-            .host
-            .blocking(move || {
-                let mut symbols = project.index.symbols_named(&word, None, 50);
-                symbols.sort_by_key(|s| s.path != path);
-                Ok(symbols.into_iter().next())
-            })
-            .await?;
+        let found = blocking(move || {
+            let mut symbols = project.index.symbols_named(&word, None, 50);
+            symbols.sort_by_key(|s| s.path != path);
+            Ok(symbols.into_iter().next())
+        })
+        .await?;
         if let Some(symbol) = found
             && let Some(info) = symbol_info(&call, &symbol.path, Some(symbol.name), symbol.range, 1)
         {
@@ -106,7 +103,7 @@ async fn get_info(call: Call) -> IdeResult<Output> {
         }
     }
     if call.project.index.status().indexing {
-        output["partialResultReason"] = super::util::INDEXING_PARTIAL_RESULT_REASON.into();
+        output["partialResultReason"] = crate::util::INDEXING_PARTIAL_RESULT_REASON.into();
     }
     Ok(Output::text(output.to_string()))
 }
@@ -213,11 +210,11 @@ fn leads_declaration(line: &str, line_comment: Option<&str>) -> bool {
 pub fn find_references() -> Tool {
     Tool::new("find_references", "Find references using the language service and the IDE's project index. Positions are 1-based UTF-16. Reports incomplete results when analysis is still running.", |call| async move {
         let path = call.resolve_readable(&call.str("filePath")?).await?;
-        let page = super::page::Page::of(&call, REFERENCES_LIMIT)?;
+        let page = crate::page::Page::of(&call, REFERENCES_LIMIT)?;
         let paths = super::search::PathScope::of(&call)?;
         let opened = open_at(&call, path).await?;
-        let request = super::tool::request_id();
-        let work = crate::ops::lsp::lsp_references(&call.host, &call.window, request, opened.doc, opened.pos, call.flag("includeDeclaration", true)?, true, false, crate::ops::Channel::new(|_| {}));
+        let request = crate::tool::request_id();
+        let work = call.backend().references(request, opened.doc, opened.pos, call.flag("includeDeclaration", true)?);
         let result = race(&call, request, work, "references timed out; retry when analysis finishes").await?;
         let mut value = serde_json::to_value(&result).map_err(|e| IdeError::internal(e.to_string()))?;
         // Convert every Location range at this boundary, including declarations.
@@ -255,7 +252,7 @@ pub fn find_references() -> Tool {
     .param(Param::optional("includeDeclaration", ParamType::Boolean, "Include declarations (default true)"))
     .param(super::search::paths_param())
     .param(Param::optional("limit", ParamType::Integer, "References to return at most (default 100)"))
-    .param(Param::optional("offset", ParamType::Integer, super::page::OFFSET))
+    .param(Param::optional("offset", ParamType::Integer, crate::page::OFFSET))
 }
 
 /// References `find_references` lists by default.
@@ -265,7 +262,7 @@ const REFERENCES_LIMIT: usize = 100;
 /// dropping it closes the document.
 #[must_use]
 struct Opened {
-    project: Arc<crate::Project>,
+    project: Arc<crate::project::Project>,
     doc: DocId,
     pos: Pos,
 }
@@ -281,14 +278,12 @@ async fn open_at(call: &Call, path: PathBuf) -> IdeResult<Opened> {
     let line = call.opt_i64("line")?.ok_or_else(|| IdeError::invalid("missing line"))?;
     let column = call.opt_i64("column")?.ok_or_else(|| IdeError::invalid("missing column"))?;
     let project = call.project.clone();
-    let (doc, text) = call
-        .host
-        .blocking(move || {
-            let text = project.text_of(&path)?;
-            let doc = project.documents.open(&path)?;
-            Ok((doc.id, text))
-        })
-        .await?;
+    let (doc, text) = blocking(move || {
+        let text = project.text_of(&path)?;
+        let doc = project.documents.open(&path)?;
+        Ok((doc.id, text))
+    })
+    .await?;
     let mut opened = Opened { project: call.project.clone(), doc, pos: Pos::default() };
     opened.pos = mcp_position(&text, line, column)?;
     Ok(opened)
@@ -309,12 +304,12 @@ async fn race<T>(
     tokio::select! {
         result = &mut work => result,
         _ = call.cancel.cancelled() => {
-            call.host.cancel_request(request);
+            call.backend().cancel_request(request);
             let _ = work.await;
             Err(IdeError::cancelled())
         }
         _ = tokio::time::sleep(LANGUAGE_SERVICE_TIMEOUT) => {
-            call.host.cancel_request(request);
+            call.backend().cancel_request(request);
             let _ = work.await;
             Err(IdeError::unavailable(timed_out))
         }
@@ -338,7 +333,7 @@ pub fn get_call_hierarchy() -> Tool {
     .param(Param::optional("direction", ParamType::String, "incoming (callers, default) or outgoing (callees)"))
     .param(super::search::paths_param())
     .param(Param::optional("limit", ParamType::Integer, "Items to return at most (default 100)"))
-    .param(Param::optional("offset", ParamType::Integer, super::page::OFFSET))
+    .param(Param::optional("offset", ParamType::Integer, crate::page::OFFSET))
 }
 
 /// Items `get_call_hierarchy` lists by default.
@@ -353,20 +348,20 @@ async fn call_hierarchy(call: Call) -> IdeResult<Output> {
         Some("outgoing") => HierarchyDirection::Outgoing,
         Some(_) => return Err(IdeError::invalid("direction must be incoming or outgoing")),
     };
-    let page = super::page::Page::of(&call, CALLS_LIMIT)?;
+    let page = crate::page::Page::of(&call, CALLS_LIMIT)?;
     let paths = super::search::PathScope::of(&call)?;
     let path = call.resolve_readable(&call.str("filePath")?).await?;
     let opened = open_at(&call, path).await?;
     let hierarchy_at = |pos| {
-        let request = super::tool::request_id();
-        let work = crate::ops::lsp::lsp_call_hierarchy(&call.host, &call.window, request, opened.doc, pos, direction);
+        let request = crate::tool::request_id();
+        let work = call.backend().call_hierarchy(request, opened.doc, pos, direction);
         race(&call, request, work, CALLS_TIMED_OUT)
     };
     let mut found = match hierarchy_at(opened.pos).await {
         // IDEA: inside a function body the hierarchy is the enclosing function's.
         Err(e) if e.kind == ErrorKind::NotFound => {
             let outline = tokio::select! {
-                outline = crate::ops::doc::doc_outline(&call.host, &call.window, opened.doc) => outline?,
+                outline = call.backend().outline(opened.doc) => outline?,
                 _ = call.cancel.cancelled() => return Err(IdeError::cancelled()),
             };
             let at = enclosing_callable(&outline, opened.pos).map(|f| f.selection_range.start);
@@ -398,7 +393,7 @@ async fn call_hierarchy(call: Call) -> IdeResult<Output> {
             return Err(IdeError::cancelled());
         }
         let Some(path) = in_file[0].file.clone() else { continue };
-        if let Ok(text) = crate::ops::fs::fs_read_text(&call.host, call.window(), path).await {
+        if let Ok(text) = call.backend().read_text(path).await {
             fill_line_texts(in_file, &text);
         }
     }

@@ -3,8 +3,9 @@
 //! Helpers shared by the tools: the strings and timeouts of JetBrains' `Constants`,
 //! resolving the paths `read_file` accepts, and text truncation.
 
-use crate::mcp::tool::Call;
-use ide_core::{IdeError, IdeResult};
+use crate::tool::{Args, Call};
+use ide_core::{Diagnostic, IdeError, IdeResult};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -66,4 +67,27 @@ pub async fn resolve_read_file(call: &Call, file_path: &str) -> IdeResult<PathBu
         None => {}
     }
     Ok(path)
+}
+
+/// Longest wait: far enough to be no limit, near enough not to overflow a deadline.
+const FOREVER_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+/// The `timeout` argument in milliseconds, `default` when absent: the agent decides how long
+/// to wait (long waits are answered on an event stream, see `ide_mcp`). As in JetBrains
+/// (`withTimeoutOrNull`), zero or a negative value times out at once.
+pub fn timeout(call: &impl Args, default: usize) -> IdeResult<Duration> {
+    Ok(match call.opt_i64("timeout")? {
+        None => Duration::from_millis(default as u64),
+        Some(n) if n <= 0 => Duration::ZERO,
+        Some(n) => Duration::from_millis((n as u64).min(FOREVER_MS)),
+    })
+}
+
+/// A diagnostic as the problem tools report it; `text` is its file's text, for `lineContent`.
+pub fn problem(d: Diagnostic, text: &str) -> Value {
+    json!({
+        "severity": d.severity, "description": d.message,
+        "lineContent": text.lines().nth(d.range.start.line as usize).unwrap_or_default(),
+        "line": d.range.start.line + 1, "column": d.range.start.col + 1, "source": d.source, "code": d.code,
+    })
 }

@@ -5,10 +5,10 @@
 //! Coordinates are 1-based, end exclusive; columns count UTF-16 code units like
 //! the editor (one per character except emoji and other astral characters).
 
-use crate::mcp::page::{OFFSET, Page};
-use crate::mcp::tool::{Call, Output, Param, ParamType, Tool};
-use crate::mcp::util::{INDEXING_PARTIAL_RESULT_REASON, MEDIUM_TIMEOUT};
-use crate::ops::search::SearchEvent;
+use crate::page::{OFFSET, Page};
+use crate::project::blocking;
+use crate::tool::{Call, CallTool as Tool, InProject, Output, Param, ParamType};
+use crate::util::{INDEXING_PARTIAL_RESULT_REASON, MEDIUM_TIMEOUT};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ide_core::{CancellationToken, IdeError, IdeResult, Location, Range};
 use ide_search::{FileMask, FileMatches, SearchQuery, SearchScope, SearchSummary};
@@ -275,7 +275,7 @@ fn context(call: &Call) -> IdeResult<(u32, u32)> {
 
 /// `line`, or when longer than [`MAX_LINE_TEXT`] UTF-16 units, the part from [`SNIPPET_AROUND`]
 /// units before 0-based UTF-16 column `start` to as many after `end`, with `…` where it was cut.
-pub(super) fn snippet(line: &str, start: usize, end: usize) -> String {
+pub fn snippet(line: &str, start: usize, end: usize) -> String {
     let units: usize = line.chars().map(char::len_utf16).sum();
     if units <= MAX_LINE_TEXT {
         return line.to_owned();
@@ -307,12 +307,11 @@ async fn fill_lines(
     absolute: impl Fn(&SearchItem) -> Option<PathBuf>,
     (before, after): (u32, u32),
 ) {
-    let host = call.host();
     let mut current: Option<(PathBuf, Option<Vec<String>>)> = None;
     for item in items {
         let (Some(path), Some(line)) = (absolute(item), item.start_line) else { continue };
         if current.as_ref().is_none_or(|(p, _)| p != &path) {
-            let text = crate::ops::fs::fs_read_text(&host, call.window(), path.clone()).await.ok();
+            let text = call.backend().read_text(path.clone()).await.ok();
             let lines = text.map(|t| t.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned()).collect());
             current = Some((path, lines));
         }
@@ -332,14 +331,14 @@ async fn fill_lines(
 // --- path globs ----------------------------------------------------------------
 
 /// The `paths` argument every query tool takes.
-pub(crate) fn paths_param() -> Param {
+pub fn paths_param() -> Param {
     Param::optional("paths", ParamType::StringList, PATHS_DESCRIPTION)
 }
 
 /// The `paths` argument: project-relative globs (absolute ones in a project attached outside
 /// the project), `!` excludes. It only narrows: what the project leaves out stays out.
 #[derive(Clone)]
-pub(crate) struct PathScope {
+pub struct PathScope {
     root: PathBuf,
     /// `None` when only excludes were given (everything is included).
     include: Option<GlobSet>,
@@ -352,8 +351,8 @@ pub(crate) struct PathScope {
 }
 
 impl PathScope {
-    pub(crate) fn of(call: &Call) -> IdeResult<Self> {
-        Self::new(call.root(), &call.project().content_roots(), &call.str_list("paths")?)
+    pub fn of(call: &impl InProject) -> IdeResult<Self> {
+        Self::new(call.root(), &call.content_roots(), &call.str_list("paths")?)
     }
 
     /// `attached`: the content roots, whose files outside `root` the globs name by absolute path.
@@ -406,21 +405,21 @@ impl PathScope {
         })
     }
 
-    pub(crate) fn is_all(&self) -> bool {
+    pub fn is_all(&self) -> bool {
         self.include.is_none() && self.exclude.is_empty()
     }
 
     /// `path` is project-relative with `/` (absolute outside the project).
-    pub(crate) fn matches(&self, path: &str) -> bool {
+    pub fn matches(&self, path: &str) -> bool {
         self.include.as_ref().is_none_or(|s| s.is_match(path)) && !self.exclude.is_match(path)
     }
 
-    pub(crate) fn matches_path(&self, path: &Path) -> bool {
+    pub fn matches_path(&self, path: &Path) -> bool {
         self.is_all() || self.matches(&shown(&self.root, path))
     }
 
     /// Whether `dir` or a file in it is in: a directory something runs in.
-    pub(crate) fn matches_dir(&self, dir: &Path) -> bool {
+    pub fn matches_dir(&self, dir: &Path) -> bool {
         if self.is_all() {
             return true;
         }
@@ -429,7 +428,7 @@ impl PathScope {
     }
 
     /// The folders to walk instead of the whole project, `None` when a glob may match anywhere.
-    pub(crate) fn roots(&self) -> Option<&[PathBuf]> {
+    pub fn roots(&self) -> Option<&[PathBuf]> {
         self.roots.as_deref()
     }
 }
@@ -511,7 +510,7 @@ fn normalize_path_pattern(pattern: &str, root: &Path, attached: &[PathBuf]) -> I
         return Ok(pattern.to_owned());
     }
     let prefix_path = Path::new(prefix);
-    let absolute = crate::mcp::tool::normalize(&if prefix_path.is_absolute() {
+    let absolute = crate::tool::normalize(&if prefix_path.is_absolute() {
         prefix_path.to_path_buf()
     } else {
         root.join(prefix_path)
@@ -664,7 +663,6 @@ async fn text_search(call: Call, is_regex: bool) -> IdeResult<Output> {
     let may_span = is_regex || pattern.contains('\n');
     let mut hits = Vec::new();
     let mut spanning = Vec::new();
-    let host = call.host();
     for (path, file) in &files {
         if hits.len() > limit {
             break;
@@ -673,7 +671,8 @@ async fn text_search(call: Call, is_regex: bool) -> IdeResult<Output> {
         // are matched again in the file's whole text, so a match keeps its real end.
         let long = |m: &ide_search::LineMatch| m.text_offset > 0 || m.text.encode_utf16().count() + 1 >= LINE_WINDOW;
         let whole = if file.matches.iter().any(long) {
-            crate::ops::fs::fs_read_text(&host, call.window(), file.path.0.clone())
+            call.backend()
+                .read_text(file.path.0.clone())
                 .await
                 .ok()
                 .and_then(|text| Some((ide_search::match_ranges(&text, &query).ok()?, text)))
@@ -764,11 +763,10 @@ type FileText = (PathBuf, String, Vec<usize>, Vec<(usize, usize)>);
 /// Find in Files reports only the first line of a match that spans lines: matches
 /// ending at a line end get their real end from matching the file's text again.
 async fn extend_spanning(call: &Call, query: &SearchQuery, hits: &mut [TextHit], spanning: Vec<(usize, PathBuf)>) {
-    let host = call.host();
     let mut current: Option<FileText> = None;
     for (i, path) in spanning {
         if current.as_ref().is_none_or(|(p, ..)| p != &path) {
-            let Ok(text) = crate::ops::fs::fs_read_text(&host, call.window(), path.clone()).await else { continue };
+            let Ok(text) = call.backend().read_text(path.clone()).await else { continue };
             let Ok(ranges) = ide_search::match_ranges(&text, query) else { continue };
             let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
             current = Some((path, text, starts, ranges));
@@ -800,34 +798,29 @@ fn byte_at(line: &str, col: u32) -> Option<usize> {
 /// Runs Find in Files for at most [`MEDIUM_TIMEOUT`], cancelling it when the call is
 /// cancelled. Returns what was found and whether the time ran out.
 async fn run_search(call: &Call, query: SearchQuery) -> IdeResult<(Vec<FileMatches>, SearchSummary, bool)> {
-    let host = call.host();
-    let request = crate::mcp::tool::request_id();
+    let backend = call.backend().clone();
+    let request = crate::tool::request_id();
     let files = Arc::new(Mutex::new(Vec::new()));
-    let done = Arc::new(Mutex::new(None));
-    let emit = {
-        let (files, done) = (files.clone(), done.clone());
-        crate::ops::Channel::new(move |event: SearchEvent| match event {
-            SearchEvent::File { file } => files.lock().push(file),
-            SearchEvent::Done { summary } => *done.lock() = Some(summary),
-        })
+    let on_file = {
+        let files = files.clone();
+        Box::new(move |file: FileMatches| files.lock().push(file))
     };
-    let search = crate::ops::search::search_start(&host, call.window(), request, query, emit);
+    let search = backend.search(request, query, on_file);
     tokio::pin!(search);
     let mut timed_out = false;
-    tokio::select! {
+    let summary = tokio::select! {
         r = &mut search => r?,
         _ = call.cancel.cancelled() => {
-            host.cancel_request(request);
+            backend.cancel_request(request);
             let _ = search.await;
             return Err(IdeError::cancelled());
         }
         _ = tokio::time::sleep(MEDIUM_TIMEOUT) => {
-            host.cancel_request(request);
-            let _ = search.await;
+            backend.cancel_request(request);
             timed_out = true;
+            search.await.unwrap_or_default()
         }
-    }
-    let summary = done.lock().take().unwrap_or_default();
+    };
     if summary.cancelled && !timed_out {
         return Err(IdeError::cancelled());
     }
@@ -878,10 +871,9 @@ async fn file_search(call: Call) -> IdeResult<Output> {
             }
         }
     }
-    let host = call.host();
+    let backend = call.backend().clone();
     let walk = Walk {
-        host: host.clone(),
-        window: call.window().to_owned(),
+        backend: backend.clone(),
         root,
         include_excluded,
         excludes,
@@ -892,16 +884,15 @@ async fn file_search(call: Call) -> IdeResult<Output> {
         deadline: Instant::now() + MEDIUM_TIMEOUT,
         timed_out: Cell::new(false),
     };
-    let (paths, more, timed_out) = host
-        .blocking(move || {
-            let mut found = Vec::new();
-            let more = roots.iter().any(|(dir, base)| walk.dir(dir, base, &mut found));
-            if walk.cancel.is_cancelled() {
-                return Err(IdeError::cancelled());
-            }
-            Ok((found, more, walk.timed_out.get()))
-        })
-        .await?;
+    let (paths, more, timed_out) = blocking(move || {
+        let mut found = Vec::new();
+        let more = roots.iter().any(|(dir, base)| walk.dir(dir, base, &mut found));
+        if walk.cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        Ok((found, more, walk.timed_out.get()))
+    })
+    .await?;
     let mut items: Vec<SearchItem> =
         paths.into_iter().map(|file_path| SearchItem { file_path, ..Default::default() }).collect();
     let next_offset = skip(page, &mut items, more);
@@ -910,8 +901,7 @@ async fn file_search(call: Call) -> IdeResult<Output> {
 }
 
 struct Walk {
-    host: Arc<crate::Host>,
-    window: String,
+    backend: Arc<dyn crate::project::Backend>,
     root: PathBuf,
     include_excluded: bool,
     excludes: Vec<(PathBuf, FileMask)>,
@@ -927,11 +917,7 @@ impl Walk {
     /// Collects matching files under `dir` (inside the walked root `base`) depth first in
     /// name order; true when it stopped early: more than `limit` match or the time ran out.
     fn dir(&self, dir: &Path, base: &Path, found: &mut Vec<String>) -> bool {
-        let Ok(mut entries) = tokio::runtime::Handle::current().block_on(crate::ops::fs::fs_read_dir(
-            &self.host,
-            &self.window,
-            dir.to_path_buf(),
-        )) else {
+        let Ok(mut entries) = self.backend.read_dir(dir) else {
             return false;
         };
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -987,13 +973,12 @@ async fn symbol_search(call: Call) -> IdeResult<Output> {
     let around = context(&call)?;
     let scope = PathScope::of(&call)?;
     let external = call.flag("include_external", false)?;
-    let host = call.host();
     let project = call.project().clone();
     let indexing_before = project.index.status().indexing;
     let pool = if scope.is_all() { limit + 1 } else { ((limit + 1) * SYMBOL_POOL_FACTOR).min(MAX_SYMBOL_POOL) };
     let found = {
         let (project, q, within) = (project.clone(), q.clone(), scope.clone());
-        host.blocking(move || {
+        blocking(move || {
             Ok(if within.is_all() {
                 project.index.find_symbols(&q, ide_index::SymbolFilter::All, pool)
             } else {
@@ -1024,7 +1009,7 @@ async fn symbol_search(call: Call) -> IdeResult<Output> {
         let (symbols, out_of_time) = workspace_symbols(&call, &q, budget).await;
         timed_out = out_of_time;
         let mut roots = project.content_roots();
-        roots.extend(crate::mcp::tool::attached_projects(call.root()));
+        roots.extend(crate::tool::attached_projects(call.root()));
         for (name, container, location) in symbols {
             let path = location.uri.clone().unwrap_or_else(|| call.display(&location.path));
             // Project files (attached projects' too) obey `paths`; library symbols are what was
@@ -1072,9 +1057,9 @@ async fn symbol_search(call: Call) -> IdeResult<Output> {
 /// The language servers' workspace symbols, and whether `budget` ran out first; empty
 /// when none runs or they fail.
 async fn workspace_symbols(call: &Call, q: &str, budget: Duration) -> (Vec<(String, Option<String>, Location)>, bool) {
-    let host = call.host();
-    let request = crate::mcp::tool::request_id();
-    let symbols = crate::ops::lsp::lsp_workspace_symbols(&host, call.window(), request, q.to_owned());
+    let backend = call.backend().clone();
+    let request = crate::tool::request_id();
+    let symbols = backend.workspace_symbols(request, q.to_owned());
     tokio::pin!(symbols);
     let result = tokio::select! {
         r = tokio::time::timeout(budget, &mut symbols) => r.ok(),
@@ -1087,7 +1072,7 @@ async fn workspace_symbols(call: &Call, q: &str, budget: Duration) -> (Vec<(Stri
             (Vec::new(), false)
         }
         None => {
-            host.cancel_request(request);
+            call.backend().cancel_request(request);
             let _ = symbols.await;
             (Vec::new(), !call.cancel.is_cancelled())
         }

@@ -21,7 +21,7 @@ app. It opens the project, its index and its language servers in a headless back
      -p "openidea-code-$os-$arch.tar.gz" -O - | tar xz -C ~/.local/bin
    ```
 
-   In this repository you can also build it: `cargo build -p ide-host --bin openidea-code`,
+   In this repository you can also build it: `cargo build -p ide-code --bin openidea-code`,
    then use `target/debug/openidea-code`.
 2. Start the project's daemon once per session. It keeps the index and the language servers warm,
    so later calls take milliseconds instead of a cold start:

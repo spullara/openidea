@@ -11,8 +11,8 @@
 //! Find in Files.
 
 use super::normalize_newlines;
-use crate::mcp::tool::{Call, Output, Param, ParamType, Tool};
-use crate::ops::search::SearchEvent;
+use crate::project::blocking;
+use crate::tool::{Call, CallTool as Tool, Output, Param, ParamType};
 use ide_core::{DocId, FileEdit, IdeError, IdeResult, Pos, Range, TextEdit, WorkspaceEdit};
 use ide_lsp::types::GotoKind;
 use ide_search::{SearchContext, SearchQuery, SearchScope};
@@ -225,30 +225,28 @@ async fn run(call: &Call) -> IdeResult<Output> {
     if !path.is_file() {
         return Err(IdeError::not_found(format!("File not found: {raw}")));
     }
-    let host = call.host();
     let project = call.project().clone();
     let (p, target) = (project.clone(), path.clone());
-    let (doc, transient) = host
-        .blocking(move || {
-            // The rename reads and changes files across the project: no buffer may be older than its file.
-            let open: Vec<PathBuf> = p
-                .documents
-                .open_documents()
-                .into_iter()
-                .filter_map(|d| p.documents.snapshot(d).ok().map(|i| i.path.to_path_buf()))
-                .chain(std::iter::once(target.clone()))
-                .collect();
-            super::refresh_from_disk(&p, &open);
-            super::open_document(&p, &target)
-        })
-        .await?;
+    let (doc, transient) = blocking(move || {
+        // The rename reads and changes files across the project: no buffer may be older than its file.
+        let open: Vec<PathBuf> = p
+            .documents
+            .open_documents()
+            .into_iter()
+            .filter_map(|d| p.documents.snapshot(d).ok().map(|i| i.path.to_path_buf()))
+            .chain(std::iter::once(target.clone()))
+            .collect();
+        super::refresh_from_disk(&p, &open);
+        super::open_document(&p, &target)
+    })
+    .await?;
     // Closed on every path out, a panic or a dropped call included.
     let _close = CloseDocument(project.clone(), transient.then_some(doc));
     Output::json(rename(call, doc, &path, &request).await?)
 }
 
 /// Closes a transient document when dropped.
-struct CloseDocument(Arc<crate::Project>, Option<DocId>);
+struct CloseDocument(Arc<crate::project::Project>, Option<DocId>);
 
 impl Drop for CloseDocument {
     fn drop(&mut self) {
@@ -295,9 +293,8 @@ newName.";
         let conflicts = Some(vec![Conflict { description }]);
         return Ok(RenameResult { conflicts, ..RenameResult::failed("conflicts_found", hint) }.with_symbol(symbol));
     }
-    let host = call.host();
-    let window = call.window();
-    match crate::ops::lsp::lsp_prepare_rename(&host, window, doc, pos).await {
+    let backend = call.backend().clone();
+    match backend.prepare_rename(doc, pos).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             let hint = "This symbol cannot be renamed. A library or compiled symbol has to change upstream.";
@@ -306,11 +303,11 @@ newName.";
         Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return Err(e),
         Err(e) => return Ok(RenameResult::failed("language_not_supported", no_server_hint(&e)).with_symbol(symbol)),
     }
-    let request = crate::mcp::tool::request_id();
+    let request = crate::tool::request_id();
     let renamed = tokio::select! {
-        r = crate::ops::lsp::lsp_rename(&host, window, request, doc, pos, req.new_name.clone()) => r,
+        r = backend.rename(request, doc, pos, req.new_name.clone()) => r,
         _ = call.cancel.cancelled() => {
-            host.cancel_request(request);
+            call.backend().cancel_request(request);
             return Err(IdeError::cancelled());
         }
     };
@@ -391,8 +388,7 @@ newName.";
         }
         _ => None,
     });
-    let (h, w) = (host.clone(), window.to_owned());
-    let written = crate::ops::lsp::apply_agent_workspace_edit(&h, &w, edit).await;
+    let written = backend.apply_workspace_edit(edit).await;
     if let Err(e) = written {
         let hint = format!("The rename stopped while it wrote. {} Read the files again before you retry.", e.message);
         return Ok(RenameResult::failed("write_failed", hint).with_symbol(symbol));
@@ -447,17 +443,14 @@ impl File<'_> {
 
     /// Where the symbol at `pos` is defined; `None` without an answer.
     async fn definition(&self, pos: Pos) -> Option<(PathBuf, Pos)> {
-        let host = self.call.host();
-        let found =
-            crate::ops::lsp::lsp_goto(&host, self.call.window(), self.doc, pos, GotoKind::Definition, Some(true)).await;
+        let found = self.call.backend().goto(self.doc, pos, GotoKind::Definition, Some(true)).await;
         let loc = found.ok()?.into_iter().find(|l| l.uri.is_none())?;
         Some((PathBuf::from(&*loc.path), loc.range.start))
     }
 
     /// Whether the language server can rename at `pos`; `Err` without one.
     async fn renameable(&self, pos: Pos) -> Result<bool, Resolution> {
-        let host = self.call.host();
-        match crate::ops::lsp::lsp_prepare_rename(&host, self.call.window(), self.doc, pos).await {
+        match self.call.backend().prepare_rename(self.doc, pos).await {
             Ok(found) => Ok(found.is_some()),
             Err(e) => Err(Resolution::Unresolved("language_not_supported", no_server_hint(&e))),
         }
@@ -493,8 +486,7 @@ impl File<'_> {
 
     /// The outline kind (`field`, `method`) of the declaration whose name is at `pos`.
     async fn kind_at(&self, pos: Pos) -> Option<String> {
-        let host = self.call.host();
-        let outline = crate::ops::doc::doc_outline(&host, self.call.window(), self.doc).await.ok()?;
+        let outline = self.call.backend().outline(self.doc).await.ok()?;
         let mut stack: Vec<&ide_core::OutlineItem> = outline.iter().collect();
         while let Some(item) = stack.pop() {
             let r = item.selection_range;
@@ -512,8 +504,7 @@ impl File<'_> {
     async fn clash(&self, pos: Pos, new_name: &str) -> Option<String> {
         let (path, at) = self.definition(pos).await.unwrap_or_else(|| (self.path.to_path_buf(), pos));
         let (doc, _close) = self.document(&path).await?;
-        let host = self.call.host();
-        let outline = crate::ops::doc::doc_outline(&host, self.call.window(), doc).await.ok()?;
+        let outline = self.call.backend().outline(doc).await.ok()?;
         let (siblings, own, parent) = siblings_of(&outline, at, None)?;
         let symbol = &siblings[own];
         let sort = family(symbol.kind)?;
@@ -559,15 +550,12 @@ impl File<'_> {
     ) -> Option<String> {
         use ide_lsp::types::HierarchyDirection;
         const MAX_TYPES: usize = 50;
-        let host = self.call.host();
-        let window = self.call.window();
+        let backend = self.call.backend().clone();
         let levels = |doc: DocId, pos: Pos, direction: HierarchyDirection| {
-            let host = host.clone();
+            let backend = backend.clone();
             async move {
-                let request = crate::mcp::tool::request_id();
-                crate::ops::lsp::lsp_type_hierarchy(&host, window, request, doc, pos, direction)
-                    .await
-                    .unwrap_or_default()
+                let request = crate::tool::request_id();
+                backend.type_hierarchy(request, doc, pos, direction).await.unwrap_or_default()
             }
         };
         for (direction, relation) in
@@ -585,7 +573,7 @@ impl File<'_> {
                 }
                 seen.push((path.clone(), at));
                 let Some((type_doc, _close)) = self.document(&path).await else { continue };
-                let outline = crate::ops::doc::doc_outline(&host, window, type_doc).await.unwrap_or_default();
+                let outline = backend.outline(type_doc).await.unwrap_or_default();
                 if let Some((types, i, _)) = siblings_of(&outline, at, None)
                     && let Some(other) = self.clashing(types[i].children.iter(), symbol, Family::Callable, new_name)
                 {
@@ -613,14 +601,13 @@ impl File<'_> {
             return Some((open, CloseDocument(project, None)));
         }
         let (p, opened) = (project.clone(), path.to_path_buf());
-        let id = self.call.host.blocking(move || Ok(p.documents.open(&opened)?.id)).await.ok()?;
+        let id = blocking(move || Ok(p.documents.open(&opened)?.id)).await.ok()?;
         Some((id, CloseDocument(project, Some(id))))
     }
 
     /// Positions of `name` as an identifier (outside comments and strings when a grammar knows them).
     async fn identifiers(&self, name: &str) -> Vec<Pos> {
-        let host = self.call.host();
-        match crate::ops::syntax::syntax_identifiers(&host, self.call.window(), self.doc, name.to_owned(), None).await {
+        match self.call.backend().identifiers(self.doc, name.to_owned()).await {
             Ok(found) if !found.is_empty() => found.into_iter().map(|o| o.range.start).collect(),
             _ => word_positions(self.text, name),
         }
@@ -1048,23 +1035,19 @@ async fn occurrences(
         include_excluded: false,
         skip_large_files: false,
     };
-    let host = call.host();
-    let request = crate::mcp::tool::request_id();
+    let backend = call.backend().clone();
+    let request = crate::tool::request_id();
     let files = Arc::new(Mutex::new(Vec::new()));
-    let emit = {
+    let on_file = {
         let files = files.clone();
-        crate::ops::Channel::new(move |event: SearchEvent| {
-            if let SearchEvent::File { file } = event {
-                files.lock().push(file);
-            }
-        })
+        Box::new(move |file: ide_search::FileMatches| files.lock().push(file))
     };
-    let search = crate::ops::search::search_start(&host, call.window(), request, query, emit);
+    let search = backend.search(request, query, on_file);
     tokio::pin!(search);
     tokio::select! {
-        r = &mut search => r?,
+        r = &mut search => { r?; }
         _ = call.cancel.cancelled() => {
-            host.cancel_request(request);
+            call.backend().cancel_request(request);
             let _ = search.await;
             return Err(IdeError::cancelled());
         }

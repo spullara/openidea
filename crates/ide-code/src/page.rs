@@ -1,6 +1,6 @@
 //! `limit` and `offset` of the tools that list things: a few items by default, the rest page by page.
 
-use super::tool::Call;
+use crate::tool::Args;
 use ide_core::{IdeError, IdeResult};
 use serde_json::{Map, Value};
 
@@ -16,7 +16,7 @@ pub struct Page {
 
 impl Page {
     /// The `limit` (`default` when absent, at most [`MAX_LIMIT`]) and `offset` (0) arguments.
-    pub fn of(call: &Call, default: usize) -> IdeResult<Self> {
+    pub fn of(call: &impl Args, default: usize) -> IdeResult<Self> {
         let limit = match call.opt_i64("limit")? {
             None => default,
             Some(n) if n <= 0 => return Err(IdeError::invalid("limit must be > 0")),
