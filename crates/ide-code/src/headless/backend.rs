@@ -505,7 +505,24 @@ impl Backend for Headless {
 
     fn file_move_edits(&self, request: RequestId, moves: Vec<FileMove>) -> BoxFuture<'_, IdeResult<FileRenameEdits>> {
         Box::pin(self.requested(request, async move |token| {
-            let mut result = self.lsp.will_rename_files(&crate::moves::pairs(&moves), token.clone()).await?;
+            let pairs = crate::moves::pairs(&moves);
+            // jdtls computes a package move only into a folder it knows: a missing target folder
+            // exists, and the servers hear of it, while they compute the edits.
+            let created = missing_parents(&pairs);
+            for dir in &created {
+                std::fs::create_dir(dir)?;
+            }
+            if !created.is_empty() {
+                self.lsp.watched_files_changed(&created, &[], &[], &[]);
+            }
+            let asked = self.lsp.will_rename_files(&pairs, token.clone()).await;
+            for dir in created.iter().rev() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            if !created.is_empty() {
+                self.lsp.watched_files_changed(&[], &[], &created, &[]);
+            }
+            let mut result = asked?;
             let roots = self.roots();
             let excludes = self.exclude_globs_in(&self.root);
             let (root, documents, syntax) = (self.root.clone(), self.documents.clone(), self.syntax.clone());
@@ -550,4 +567,20 @@ impl Backend for Headless {
             Ok(id)
         })
     }
+}
+
+/// The folders that `moves` move into and that do not exist yet, outermost first.
+fn missing_parents(moves: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    for (_, to) in moves {
+        let mut dirs: Vec<PathBuf> =
+            to.ancestors().skip(1).take_while(|dir| !dir.exists()).map(Path::to_path_buf).collect();
+        dirs.reverse();
+        for dir in dirs {
+            if !missing.contains(&dir) {
+                missing.push(dir);
+            }
+        }
+    }
+    missing
 }
