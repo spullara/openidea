@@ -1,9 +1,10 @@
 //! `check_files`: fresh diagnostics from the language servers right after an edit, and why a
 //! file could not be checked (no server for it, not installed, crashed, misconfigured…).
 
-use super::editors::problem;
-use crate::mcp::run::timeout;
-use crate::mcp::tool::{Call, Output, Param, ParamType, Tool};
+use crate::project::blocking;
+use crate::tool::{Call, CallTool as Tool, Output, Param, ParamType};
+use crate::util::problem;
+use crate::util::timeout;
 use ide_core::{IdeError, IdeResult, Severity};
 use ide_lsp::DocumentCheck;
 use serde_json::{Value, json};
@@ -128,26 +129,22 @@ async fn check(call: &Call, path: &std::path::Path, limit: Duration) -> IdeResul
     let p = path.to_owned();
     let at = Instant::now();
     // Synced now: the file watcher's reload of a change made outside the IDE may not have run.
-    let (doc, changed, dirty) = call
-        .host()
-        .blocking(move || {
-            let before = docs.by_path(&p).and_then(|d| docs.version(d).ok().map(|v| (d, v)));
-            docs.on_disk_changed(std::slice::from_ref(&p));
-            let doc = docs.open(&p)?.id;
-            let changed = before.is_none_or(|(d, v)| d != doc || docs.version(d).is_ok_and(|now| now != v));
-            Ok((doc, changed, docs.is_dirty(doc).unwrap_or(false)))
-        })
-        .await?;
+    let (doc, changed, dirty) = blocking(move || {
+        let before = docs.by_path(&p).and_then(|d| docs.version(d).ok().map(|v| (d, v)));
+        docs.on_disk_changed(std::slice::from_ref(&p));
+        let doc = docs.open(&p)?.id;
+        let changed = before.is_none_or(|(d, v)| d != doc || docs.version(d).is_ok_and(|now| now != v));
+        Ok((doc, changed, docs.is_dirty(doc).unwrap_or(false)))
+    })
+    .await?;
     let result = project.lsp.check_document(doc, changed.then_some(at), limit, &call.cancel).await;
     let text = project.documents.text_snapshot(doc).map(|t| t.text).unwrap_or_default();
     let docs = project.documents.clone();
-    let _ = call
-        .host()
-        .blocking(move || {
-            docs.close(doc);
-            Ok(())
-        })
-        .await;
+    let _ = blocking(move || {
+        docs.close(doc);
+        Ok(())
+    })
+    .await;
     Ok((result?, dirty, text))
 }
 

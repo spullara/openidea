@@ -2,9 +2,10 @@
 // the list_directory_tree part of FileToolset.kt, src/com/intellij/mcpserver/util/fs.util.kt), Apache-2.0.
 //! Reading files and listing directories.
 
-use crate::mcp::page::{OFFSET, Page};
-use crate::mcp::tool::{Call, Output, Param, ParamType, Tool};
-use crate::mcp::util::{
+use crate::page::{OFFSET, Page};
+use crate::project::blocking;
+use crate::tool::{Call, CallTool as Tool, Output, Param, ParamType};
+use crate::util::{
     self, RELATIVE_PATH_IN_PROJECT_DESCRIPTION, TIMED_OUT_DESCRIPTION, TIMEOUT_MILLISECONDS_DESCRIPTION,
 };
 use ide_core::{CancellationToken, IdeError, IdeResult};
@@ -40,7 +41,7 @@ working directory or permissions. Other tools reach an attached project by its r
         |call| async move {
             let root = call.root().to_path_buf();
             let mut roots = vec![root.clone()];
-            roots.extend(crate::mcp::tool::trusted_attachments(&call.host.trust, &root));
+            roots.extend(call.backend().trusted_attachments());
             Output::json(json!({ "projectRoot": root, "roots": roots }))
         },
     )
@@ -78,7 +79,7 @@ The maximum accepted limit is 5000 lines.",
                     probe.size
                 )));
             }
-            let text = crate::ops::fs::fs_read_text(&call.host(), call.window(), path).await?;
+            let text = call.backend().read_text(path).await?;
             Ok(Output::text(render_slice(&text, offset as usize, limit as usize, window)?))
         },
     )
@@ -220,9 +221,7 @@ marked directory are not marked again.",
                 above: Vec::new(),
                 marks,
             };
-            let tree = call
-                .host()
-                .blocking(move || {
+            let tree = blocking(move || {
                     tree.render(&dir, "", true, max_depth, true, root_mark, !root_mark.is_empty());
                     Ok(tree)
                 })

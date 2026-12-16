@@ -34,6 +34,7 @@ pub mod pty;
 pub mod real_path;
 pub mod remote_settings;
 pub mod settings;
+pub mod shell_env;
 pub mod task;
 pub mod text;
 pub mod tool_path;

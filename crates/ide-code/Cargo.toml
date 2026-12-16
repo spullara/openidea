@@ -1,0 +1,40 @@
+[package]
+name = "ide-code"
+description = "The search, code insight and refactoring tools on the core crates, and the `openidea-code` command that runs them headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openidea-code"
+path = "src/bin/openidea-code.rs"
+
+[dependencies]
+ide-build.workspace = true
+ide-core.workspace = true
+ide-index.workspace = true
+ide-language.workspace = true
+ide-lsp.workspace = true
+ide-run.workspace = true
+ide-sdk.workspace = true
+ide-search.workspace = true
+ide-syntax.workspace = true
+ide-text.workspace = true
+ide-tools = { path = "../ide-tools" }
+ide-vfs.workspace = true
+ide-workspace.workspace = true
+blake3.workspace = true
+dirs.workspace = true
+dunce.workspace = true
+futures.workspace = true
+globset.workspace = true
+ignore.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar = { version = "2.7", default-features = false }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-std", "net", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+

@@ -48,7 +48,7 @@ pub fn tools() -> Vec<Tool> {
 /// Standalone tools exposed to an internal automation `caller_task` even when its working folder
 /// is not an open project window (e.g. `ChatOnly` or headless `--scheduler` runs).
 pub(super) fn standalone_task_tools() -> Vec<ide_mcp::Tool> {
-    vec![schedule_next_run().metadata, preview_automation_schedule().metadata]
+    vec![super::listed(schedule_next_run().metadata), super::listed(preview_automation_schedule().metadata)]
 }
 
 fn trigger_schema(description: &'static str) -> Value {

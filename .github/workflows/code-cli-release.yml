@@ -96,7 +96,7 @@ jobs:
         run: |
           # musl-tools only ships `musl-gcc`; cc-rs would look for `<arch>-linux-musl-gcc`.
           if [ "$RUNNER_OS" = Linux ]; then export "CC_${TARGET//-/_}=musl-gcc"; fi
-          cargo build --profile "$PROFILE" --locked -p ide-host --bin openidea-code --target "$TARGET"
+          cargo build --profile "$PROFILE" --locked -p ide-code --bin openidea-code --target "$TARGET"
           mkdir -p out && cp "${CARGO_TARGET_DIR:-target}/$TARGET/$PROFILE/openidea-code" out/
       # Developer ID signature with the hardened runtime, then notarization, so Gatekeeper
       # accepts a downloaded binary. Without the secrets the binary stays unsigned.
@@ -138,7 +138,7 @@ jobs:
           echo "Signing"
           "$work/rcodesign" sign --pem-file "$work/identity.pem" \
             --for-notarization --code-signature-flags runtime \
-            --entitlements-xml-file crates/ide-host/openidea-code.entitlements "$binary"
+            --entitlements-xml-file crates/ide-code/openidea-code.entitlements "$binary"
           codesign --verify --strict --verbose=2 "$binary"
           team=$(codesign -dv "$binary" 2>&1 | sed -n 's/^TeamIdentifier=//p')
           echo "Signed for team $team"

@@ -1,30 +1,27 @@
 //! Built-in IDE tools. Transport and discovery live in `ide-mcp`.
 mod automations;
 mod background;
-mod check;
-pub mod cli;
+mod code;
 mod database;
 mod debug;
 mod devcontainer;
-mod edit;
 mod editors;
 mod requests;
 pub(crate) mod run;
 mod vcs;
 pub use background::{BackgroundProjects, McpBackgroundHold, McpBackgroundProject};
 pub use requests::Requests;
-mod files;
 mod http;
-mod page;
 mod plugins;
 pub mod reports;
-mod search;
 pub mod service;
-mod symbols;
 mod tool;
 
+use code::host_tools;
+use ide_code::page;
+use ide_code::tools::{check, edit, files, search, symbols};
+
 pub(crate) use tool::{PROJECT_PATH, trusted_attachments};
-mod util;
 
 use crate::Host;
 use ide_core::{CancellationToken, IdeError};
@@ -48,19 +45,19 @@ impl Registry {
 /// The built-in tools by the group Settings › Exposed IDE Tools lists them under.
 fn tool_groups(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
     let mut groups = vec![
-        ("Files", files::tools()),
-        ("Search", search::tools()),
+        ("Files", host_tools(files::tools())),
+        ("Search", host_tools(search::tools())),
         ("Editors", editors::tools()),
         (
             "Code Insight",
-            vec![
+            host_tools(vec![
                 check::check_files(),
                 symbols::get_symbol_info(),
                 symbols::find_references(),
                 symbols::get_call_hierarchy(),
-            ],
+            ]),
         ),
-        ("Code Editing", edit::tools()),
+        ("Code Editing", code_editing()),
         ("Run", run::tools()),
         ("Debug", debug::tools()),
         ("Version Control", vcs::tools()),
@@ -73,6 +70,25 @@ fn tool_groups(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
     groups.push(("Automations", automations::tools()));
     groups.push(("Plugins", plugins::tools()));
     groups
+}
+
+/// The editing tools: the files the project changes, and the editor that shows one.
+fn code_editing() -> Vec<tool::Tool> {
+    let mut tools = host_tools(edit::tools());
+    tools.push(editors::open_file_in_editor());
+    tools
+}
+
+/// A tool as MCP clients list it.
+fn listed(tool: ide_code::ToolInfo) -> ide_mcp::Tool {
+    ide_mcp::Tool {
+        name: tool.name,
+        description: tool.description,
+        input_schema: tool.input_schema,
+        output_schema: tool.output_schema,
+        read_only: tool.read_only,
+        destructive: tool.destructive,
+    }
 }
 
 fn tools(local_desktop: bool) -> Vec<tool::Tool> {
@@ -94,7 +110,7 @@ fn disabled_tools(host: &Host) -> Vec<String> {
 fn tool_list(host: &Host, root: &Path, trusted: bool) -> Vec<(&'static str, ide_mcp::Tool)> {
     let mut all: Vec<_> = tool_groups(host.local_desktop)
         .into_iter()
-        .flat_map(|(group, tools)| tools.into_iter().map(move |t| (group, t.metadata)))
+        .flat_map(|(group, tools)| tools.into_iter().map(move |t| (group, listed(t.metadata))))
         .collect();
     if let Some(plugins) = host.plugin_host() {
         all.extend(plugins.mcp_tools(root).into_iter().map(|(_, _, tool)| ("Plugins", with_project_path(tool))));
@@ -420,7 +436,7 @@ impl Registry {
 mod tests {
     #[test]
     fn restricted_mode_excludes_execution_tools() {
-        let mut tool = super::tools(false).remove(0).metadata;
+        let mut tool = super::listed(super::tools(false).remove(0).metadata);
         assert!(super::allowed(&tool, false));
         tool.read_only = false;
         assert!(!super::allowed(&tool, false));

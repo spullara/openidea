@@ -9,12 +9,14 @@
 
 use super::diff::{ChangedFileText, MAX_DIFF_LINES, build_unified_diff};
 use super::{edits_for, open_document, requested_files, whole_range};
-use crate::mcp::tool::{Call, Output, Param, ParamType, Tool};
-use crate::ops::lsp::RUFF_ORGANIZE_IMPORTS;
+use crate::project::blocking;
+use crate::tool::{Call, CallTool as Tool, Output, Param, ParamType};
 use ide_core::{DocId, IdeError, IdeResult};
 use std::path::Path;
 
 const ORGANIZE_IMPORTS: &str = "source.organizeImports";
+/// The kind of the Optimize Imports action Ruff runs for a Python file no server organizes.
+pub const RUFF_ORGANIZE_IMPORTS: &str = "source.organizeImports.ruff";
 
 pub(super) fn reformat_file() -> Tool {
     Tool::new(
@@ -110,10 +112,9 @@ struct Outcome {
 
 /// Runs the job on one file's document (opened transiently when it is not open) and saves it.
 async fn process(call: &Call, path: &Path, job: Job) -> IdeResult<Outcome> {
-    let host = call.host();
     let project = call.project().clone();
     let (p, target) = (project.clone(), path.to_path_buf());
-    let (doc, transient) = host.blocking(move || open_document(&p, &target)).await?;
+    let (doc, transient) = blocking(move || open_document(&p, &target)).await?;
     let result = async {
         let info = project.documents.snapshot(doc)?;
         if info.read_only {
@@ -134,14 +135,13 @@ async fn process(call: &Call, path: &Path, job: Job) -> IdeResult<Outcome> {
             format(call, doc, &info).await?;
         }
         let p = project.clone();
-        let after = host
-            .blocking(move || {
-                if !info.dirty && p.documents.is_dirty(doc)? {
-                    p.documents.save(doc)?;
-                }
-                Ok(p.documents.text_snapshot(doc)?.text)
-            })
-            .await?;
+        let after = blocking(move || {
+            if !info.dirty && p.documents.is_dirty(doc)? {
+                p.documents.save(doc)?;
+            }
+            Ok(p.documents.text_snapshot(doc)?.text)
+        })
+        .await?;
         Ok(Outcome { before, after, notes })
     }
     .await;
@@ -153,7 +153,7 @@ async fn process(call: &Call, path: &Path, job: Job) -> IdeResult<Outcome> {
 
 /// Formats the whole document with its language server; indentation from EditorConfig, else the settings.
 async fn format(call: &Call, doc: DocId, info: &ide_workspace::DocumentInfo) -> IdeResult<()> {
-    let host = call.host();
+    let backend = call.backend().clone();
     let project = call.project().clone();
     let editor = project.settings.effective().editor;
     let ec = info.editorconfig.as_ref();
@@ -165,10 +165,10 @@ async fn format(call: &Call, doc: DocId, info: &ide_workspace::DocumentInfo) -> 
     let options = ide_lsp::types::FormatOptions { tab_size, insert_spaces, on_save: false, tool: None };
     let version = project.documents.text_snapshot(doc)?.version;
     let edits = tokio::select! {
-        r = crate::ops::lsp::lsp_format(&host, call.window(), doc, None, options) => r?,
+        r = backend.format(doc, None, options) => r?,
         _ = call.cancel.cancelled() => return Err(IdeError::cancelled()),
     };
-    host.blocking(move || {
+    blocking(move || {
         if project.documents.text_snapshot(doc)?.version != version {
             return Err(IdeError::unavailable("the file changed while it was being formatted; try again"));
         }
@@ -180,15 +180,14 @@ async fn format(call: &Call, doc: DocId, info: &ide_workspace::DocumentInfo) -> 
 /// Runs the document's `source.organizeImports` code action, including the host's Ruff fallback.
 /// Nothing offered: nothing to do, unless the server says it has no such action at all.
 pub(super) async fn organize_imports(call: &Call, doc: DocId, path: &Path) -> IdeResult<()> {
-    let host = call.host();
-    let window = call.window();
+    let backend = call.backend().clone();
     let text = call.project().documents.text_snapshot(doc)?.text;
-    let request = crate::mcp::tool::request_id();
+    let request = crate::tool::request_id();
     let only = vec![ORGANIZE_IMPORTS.to_owned()];
     let query = tokio::select! {
-        r = crate::ops::lsp::lsp_code_action_query(&host, window, request, doc, whole_range(&text), only) => r?,
+        r = backend.code_action_query(request, doc, whole_range(&text), only) => r?,
         _ = call.cancel.cancelled() => {
-            host.cancel_request(request);
+            call.backend().cancel_request(request);
             return Err(IdeError::cancelled());
         }
     };
@@ -214,14 +213,14 @@ pub(super) async fn organize_imports(call: &Call, doc: DocId, path: &Path) -> Id
             Err(IdeError::unavailable("the language server of this file offers no organize imports action"))
         };
     };
-    let action = crate::ops::lsp::lsp_resolve_code_action(&host, window, doc, action).await?;
+    let action = backend.resolve_code_action(doc, action).await?;
     match &action.edit {
         Some(edit) => {
             let edits = edits_for(edit, path);
             let project = call.project().clone();
-            host.blocking(move || project.documents.apply_edits(doc, &edits).map(|_| ())).await
+            blocking(move || project.documents.apply_edits(doc, &edits).map(|_| ())).await
         }
         // The server applies the change itself (`workspace/applyEdit` during the command).
-        None => crate::ops::lsp::lsp_apply_code_action(&host, window, doc, action).await,
+        None => backend.apply_code_action(doc, action).await,
     }
 }

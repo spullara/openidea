@@ -5,14 +5,14 @@
 //! keeps its index and language servers warm between calls; without one, each call opens the
 //! project in this process.
 
+use ide_code::cli::{self, Session};
+use ide_code::headless::Home;
+use ide_code::tool::ToolInfo;
 use ide_core::{CancellationToken, IdeError};
-use ide_host::mcp::cli::{self, Session};
-use ide_host::{Host, HostConfig};
 use ide_language::LanguageRegistry;
 use serde_json::{Map, Value, json};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// Short names for the tools, in the order the usage lists them.
 const ALIASES: &[(&str, &str)] = &[
@@ -159,7 +159,7 @@ fn alias_of(tool: &str) -> Option<&'static str> {
     ALIASES.iter().find(|(_, t)| *t == tool).map(|(a, _)| *a)
 }
 
-fn find_tool(name: &str) -> Result<ide_mcp::Tool, Failure> {
+fn find_tool(name: &str) -> Result<ToolInfo, Failure> {
     let name = ALIASES.iter().find(|(a, _)| *a == name).map_or(name, |(_, t)| t);
     cli::tools()
         .into_iter()
@@ -209,7 +209,7 @@ Paths are relative to the project root."
     );
 }
 
-fn print_tool_help(tool: &ide_mcp::Tool) {
+fn print_tool_help(tool: &ToolInfo) {
     let alias = alias_of(&tool.name).map(|a| format!(" (alias: {a})")).unwrap_or_default();
     println!("{}{alias}{}\n\n{}\n", tool.name, if tool.read_only { "" } else { " — edits files" }, tool.description);
     let required = required_params(tool);
@@ -233,7 +233,7 @@ fn print_tool_help(tool: &ide_mcp::Tool) {
     }
 }
 
-fn required_params(tool: &ide_mcp::Tool) -> Vec<String> {
+fn required_params(tool: &ToolInfo) -> Vec<String> {
     tool.input_schema["required"]
         .as_array()
         .map(|r| r.iter().filter_map(Value::as_str).filter(|n| *n != "projectPath").map(str::to_owned).collect())
@@ -263,7 +263,7 @@ fn split_position(raw: &str) -> Option<(&str, i64, i64)> {
 }
 
 /// The JSON arguments of `tool` from command-line words, typed by its schema.
-fn tool_args(tool: &ide_mcp::Tool, words: &[String]) -> Result<Value, Failure> {
+fn tool_args(tool: &ToolInfo, words: &[String]) -> Result<Value, Failure> {
     let schema = strip_project_path(tool.input_schema.clone());
     let empty = Map::new();
     let props = schema["properties"].as_object().unwrap_or(&empty);
@@ -420,34 +420,18 @@ fn init_process(base: &Path, level: &str) {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("OPENIDEA_LOG").unwrap_or_else(|_| level.into()))
         .init();
     ide_core::process::raise_open_file_limit();
-    ide_host::shell_env::inherit_login_shell_env("openidea-code");
+    ide_core::shell_env::inherit_login_shell_env("openidea-code");
     let data_dir = base.join("data");
     ide_tools::extend_process_path(&data_dir);
-    ide_dap::adapter::set_tools_root(ide_tools::tools_dir(&data_dir));
     ide_sdk::java::add_jdk_root(&ide_tools::jdk::jdks_dir(&data_dir));
 }
 
-fn new_host(base: &Path) -> Result<Arc<Host>, String> {
-    let (config_dir, data_dir) = (base.join("config"), base.join("data"));
-    for dir in [&config_dir, &data_dir] {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    let languages = LanguageRegistry::load(Some(&config_dir.join("languages")))
-        .map_err(|e| format!("language definitions: {e}"))?;
-    Ok(Arc::new(
-        Host::new(HostConfig {
-            config_dir,
-            local_data_dir: data_dir.clone(),
-            data_dir,
-            languages: Arc::new(languages),
-            syntax: Arc::default(),
-            sink_for: Box::new(|_| Arc::new(ide_core::NullSink)),
-            owner: |w| w,
-            runtime: tokio::runtime::Handle::current(),
-            project_environment: true,
-        })
-        .with_subversion(false),
-    ))
+/// The command's home and the language definitions, with the user's own from its `config`.
+fn open_home(base: &Path) -> Result<(Home, LanguageRegistry), Failure> {
+    let home = Home::new(base).map_err(|e| Failure::Tool(e.message))?;
+    let languages = LanguageRegistry::load(Some(&home.config_dir.join("languages")))
+        .map_err(|e| Failure::Tool(format!("language definitions: {e}")))?;
+    Ok((home, languages))
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -464,9 +448,9 @@ fn execute(options: &Options, tool: &str, args: Value) -> Result<i32, Failure> {
         return finish(reply, options.pretty);
     }
     init_process(&base, "warn");
+    let (home, languages) = open_home(&base)?;
     let result = runtime().block_on(async {
-        let host = new_host(&base).map_err(Failure::Tool)?;
-        let session = Session::open(host.clone(), &root).map_err(|e| Failure::Tool(e.message))?;
+        let session = Session::open(&home, &root, &languages, false).map_err(|e| Failure::Tool(e.message))?;
         let cancel = CancellationToken::new();
         let interrupt = cancel.clone();
         tokio::spawn(async move {
@@ -475,8 +459,7 @@ fn execute(options: &Options, tool: &str, args: Value) -> Result<i32, Failure> {
             }
         });
         let result = session.call(tool, args, cancel).await;
-        session.close();
-        host.shutdown().await;
+        session.close().await;
         Ok::<_, Failure>(reply_of(result))
     })?;
     finish(result, options.pretty)
@@ -585,6 +568,7 @@ fn daemon(options: &Options, args: &[String]) -> Result<i32, Failure> {
 /// The daemon itself: `__serve <root> <idle-minutes>`, started by `daemon start`.
 #[cfg(unix)]
 fn serve(args: &[String]) -> Result<i32, Failure> {
+    use std::sync::Arc;
     let [root, idle] = args else {
         return Err(usage_error("usage: openidea-code __serve <root> <idle-minutes>"));
     };
@@ -592,9 +576,9 @@ fn serve(args: &[String]) -> Result<i32, Failure> {
     let idle = std::time::Duration::from_secs(idle.parse::<u64>().unwrap_or(DEFAULT_IDLE_MINUTES).max(1) * 60);
     let base = server_home();
     init_process(&base, "info");
+    let (home, languages) = open_home(&base)?;
     runtime().block_on(async move {
-        let host = new_host(&base).map_err(Failure::Tool)?;
-        let session = Arc::new(Session::open(host.clone(), &root).map_err(|e| Failure::Tool(e.message))?);
+        let session = Arc::new(Session::open(&home, &root, &languages, true).map_err(|e| Failure::Tool(e.message))?);
         let socket = cli::socket_path(&base.join("data"), session.root());
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(&socket)
@@ -625,9 +609,8 @@ fn serve(args: &[String]) -> Result<i32, Failure> {
         let _ = std::fs::remove_file(&socket);
         drop(listener);
         if let Ok(session) = Arc::try_unwrap(session) {
-            session.close();
+            session.close().await;
         }
-        host.shutdown().await;
         Ok(0)
     })
 }
@@ -651,7 +634,7 @@ impl Default for DaemonState {
 }
 
 #[cfg(unix)]
-async fn answer(stream: tokio::net::UnixStream, session: Arc<Session>, state: Arc<DaemonState>) {
+async fn answer(stream: tokio::net::UnixStream, session: std::sync::Arc<Session>, state: std::sync::Arc<DaemonState>) {
     use std::sync::atomic::Ordering;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (read, mut write) = stream.into_split();

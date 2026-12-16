@@ -1,61 +1,52 @@
 //! The search, code insight and refactoring tools without a window or an MCP client, for the
 //! `openidea-code` command: a project opened in this process answers them.
-use super::tool::{Call, Output, Param, ParamType, Tool};
-use crate::{Host, Project};
-use ide_core::{CancellationToken, IdeError, IdeResult};
-use ide_workspace::FileMove;
+use crate::headless::{self, Home, Opened};
+use crate::tool::{Call, CallTool as Tool, Output, Param, ParamType, ToolInfo};
+use ide_core::{CancellationToken, FileMove, IdeError, IdeResult};
+use ide_language::LanguageRegistry;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// The client name tool calls from the command report.
 const CLIENT: &str = "openidea-code";
 
 /// Tools that need a window or only describe the MCP connection.
-const LEFT_OUT: &[&str] = &["open_file_in_editor", "get_workspace_roots"];
+const LEFT_OUT: &[&str] = &["get_workspace_roots"];
 
 fn builtin() -> Vec<Tool> {
-    let mut tools: Vec<Tool> = super::files::tools();
-    tools.extend(super::search::tools());
+    let mut tools: Vec<Tool> = crate::tools::files::tools();
+    tools.extend(crate::tools::search::tools());
     tools.extend([
-        super::check::check_files(),
-        super::symbols::get_symbol_info(),
-        super::symbols::find_references(),
-        super::symbols::get_call_hierarchy(),
+        crate::tools::check::check_files(),
+        crate::tools::symbols::get_symbol_info(),
+        crate::tools::symbols::find_references(),
+        crate::tools::symbols::get_call_hierarchy(),
     ]);
-    tools.extend(super::edit::tools());
+    tools.extend(crate::tools::edit::tools());
     tools.push(move_files());
     tools.retain(|t| !LEFT_OUT.contains(&t.metadata.name.as_str()));
     tools
 }
 
 /// What the command offers, in the order it lists them.
-pub fn tools() -> Vec<ide_mcp::Tool> {
+pub fn tools() -> Vec<ToolInfo> {
     builtin().into_iter().map(|t| t.metadata).collect()
 }
 
 /// A project open in this process for tool calls. Opening trusts its root for this process only:
 /// naming the folder on the command line is the user's decision to work in it.
 pub struct Session {
-    host: Arc<Host>,
-    window: String,
-    project: Arc<Project>,
+    opened: Opened,
 }
 
 impl Session {
-    pub fn open(host: Arc<Host>, root: &Path) -> IdeResult<Self> {
-        let root = dunce::canonicalize(root)?;
-        if !root.is_dir() {
-            return Err(IdeError::invalid(format!("{} is not a directory", root.display())));
-        }
-        host.trust.inherit(&root)?;
-        let window = super::BackgroundProjects::key(&root);
-        let project = host.open_project(&window, &root)?;
-        Ok(Self { host, window, project })
+    /// Opens the project at `root`; `watch` keeps it current with changes other programs make.
+    pub fn open(home: &Home, root: &Path, languages: &LanguageRegistry, watch: bool) -> IdeResult<Self> {
+        Ok(Self { opened: headless::open(home, root, languages, watch)? })
     }
 
     pub fn root(&self) -> &Path {
-        &self.project.root
+        self.opened.root()
     }
 
     pub async fn call(&self, name: &str, args: Value, cancel: CancellationToken) -> IdeResult<String> {
@@ -67,14 +58,11 @@ impl Session {
             return Err(IdeError::invalid("arguments must be a JSON object"));
         }
         let call = Call {
-            host: self.host.clone(),
-            project: self.project.clone(),
-            window: self.window.clone(),
+            client: CLIENT.into(),
+            tool: name.into(),
+            project: self.opened.project.clone(),
             args,
             cancel: cancel.clone(),
-            client: CLIENT.into(),
-            caller_session: None,
-            tool: name.into(),
         };
         let result = tokio::select! {
             result = (tool.handler)(call) => result,
@@ -83,8 +71,9 @@ impl Session {
         result.map(|out| out.0)
     }
 
-    pub fn close(self) {
-        self.host.close_project(&self.window);
+    /// Stops the project's language servers.
+    pub async fn close(self) {
+        self.opened.close().await;
     }
 }
 
@@ -129,9 +118,8 @@ async fn run_move(call: &Call) -> IdeResult<Output> {
         }
         moves.push(FileMove { from: from.into(), to: dest.into() });
     }
-    let request = super::tool::request_id();
-    let edits =
-        crate::ops::refactor::refactor_file_move_edits(&call.host, &call.window, request, moves.clone()).await?;
+    let request = crate::tool::request_id();
+    let edits = call.backend().file_move_edits(request, moves.clone()).await?;
     let edited: Vec<String> = edits
         .edit
         .files
@@ -158,8 +146,7 @@ async fn run_move(call: &Call) -> IdeResult<Output> {
         [one] => format!("Move {one}"),
         many => format!("Move {} items", many.len()),
     };
-    crate::ops::refactor::refactor_move_files(&call.host, &call.window, moves.clone(), edits.edit.clone(), label)
-        .await?;
+    call.backend().move_files(moves.clone(), edits.edit.clone(), label).await?;
     report(true)
 }
 

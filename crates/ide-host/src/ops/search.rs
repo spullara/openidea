@@ -5,6 +5,8 @@ use ide_core::{IdeResult, RequestId};
 use ide_search::{FileMatches, ProjectFileSet, SearchQuery, SearchSummary};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+
+pub use ide_code::setup::{literal_range, rebase_masks};
 use std::path::Path;
 
 #[derive(Clone, Serialize, Deserialize, Type)]
@@ -12,14 +14,6 @@ use std::path::Path;
 pub enum SearchEvent {
     File { file: FileMatches },
     Done { summary: SearchSummary },
-}
-
-pub fn literal_range(l: ide_language::Literal) -> ide_search::LiteralRange {
-    let kind = match l.kind {
-        ide_language::LiteralKind::Comment => ide_search::LiteralKind::Comment,
-        ide_language::LiteralKind::String => ide_search::LiteralKind::String,
-    };
-    ide_search::LiteralRange { start: l.start, end: l.end, kind }
 }
 
 /// Comments and string literals of `text`, for the search context of Find and Replace in Files.
@@ -158,36 +152,6 @@ pub(crate) fn search_project(
     Ok(total)
 }
 
-/// Project-relative `masks` (each a comma-separated list) for a search from the content root
-/// shown as `prefix`: paths below it lose the prefix, other paths can match nothing there and
-/// are dropped, names and `**/` patterns (`*.rs`, `**/build/**`) stay as they are.
-pub(crate) fn rebase_masks(masks: &[String], prefix: &str) -> Vec<String> {
-    let prefix = format!("{}/", prefix.trim_end_matches('/'));
-    masks
-        .iter()
-        .filter_map(|group| {
-            let kept: Vec<String> = group
-                .split(',')
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .filter_map(|mask| {
-                    let (negated, body) = mask.strip_prefix('!').map_or(("", mask), |b| ("!", b.trim()));
-                    let body = body.trim_start_matches("./");
-                    // `/name` is a path from the root (an excluded file there), not a name anywhere.
-                    let anchored = body.starts_with('/');
-                    let body = body.trim_start_matches('/');
-                    if !anchored && (!body.contains('/') || body.starts_with("**/")) {
-                        return Some(mask.to_owned());
-                    }
-                    let anchor = if anchored { "/" } else { "" };
-                    body.strip_prefix(&prefix).map(|rest| format!("{negated}{anchor}{rest}"))
-                })
-                .collect();
-            (!kept.is_empty()).then(|| kept.join(","))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -198,11 +162,11 @@ mod tests {
     #[test]
     fn masks_follow_the_root_they_search() {
         let masks = vec![".wt/a/src/**, src/**".into(), "*.rs".into(), "!.wt/a/out/**".into(), "**/build/**".into()];
-        assert_eq!(super::rebase_masks(&masks, ".wt/a"), ["src/**", "*.rs", "!out/**", "**/build/**"]);
-        assert_eq!(super::rebase_masks(&["src/**".into()], ".wt/a"), Vec::<String>::new());
+        assert_eq!(ide_code::setup::rebase_masks(&masks, ".wt/a"), ["src/**", "*.rs", "!out/**", "**/build/**"]);
+        assert_eq!(ide_code::setup::rebase_masks(&["src/**".into()], ".wt/a"), Vec::<String>::new());
         // An excluded file is a path from the root: it follows the root, never a name anywhere.
         let files = vec!["/package-lock.json".into(), "/.wt/a/package-lock.json".into(), "/.wt/a/gen/x.json".into()];
-        assert_eq!(super::rebase_masks(&files, ".wt/a"), ["/package-lock.json", "/gen/x.json"]);
+        assert_eq!(ide_code::setup::rebase_masks(&files, ".wt/a"), ["/package-lock.json", "/gen/x.json"]);
     }
 }
 

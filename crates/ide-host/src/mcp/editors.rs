@@ -1,7 +1,9 @@
 use super::page::{OFFSET, Page};
 use super::search::{PathScope, paths_param};
 use super::tool::{Call, Output, Param, ParamType, Tool};
-use ide_core::{Diagnostic, IdeResult, Severity};
+use ide_code::util::problem;
+use ide_core::event::McpUiRequest;
+use ide_core::{IdeError, IdeResult, Severity};
 use serde_json::{Map, Value, json};
 
 /// Problems `get_project_problems` lists by default.
@@ -86,14 +88,6 @@ async fn current_file(call: Call) -> IdeResult<Output> {
     })
 }
 
-pub(super) fn problem(d: Diagnostic, text: &str) -> Value {
-    json!({
-        "severity": d.severity, "description": d.message,
-        "lineContent": text.lines().nth(d.range.start.line as usize).unwrap_or_default(),
-        "line": d.range.start.line + 1, "column": d.range.start.col + 1, "source": d.source, "code": d.code,
-    })
-}
-
 async fn file_problems(call: Call) -> IdeResult<Output> {
     problems_reported_by_a_window(&call)?;
     let path = call.resolve_readable(&call.str("filePath")?).await?;
@@ -136,4 +130,40 @@ async fn project_problems(call: Call) -> IdeResult<Output> {
     }
     out.insert("files".into(), files.into());
     Output::json(Value::Object(out))
+}
+
+/// Opens a file in the project's editor.
+pub(super) fn open_file_in_editor() -> Tool {
+    Tool::new(
+        "open_file_in_editor",
+        "Opens the specified file in the IDE editor.
+Requires a filePath parameter containing the path to the file to open.
+The file path can be absolute or relative to the project root.
+Optionally puts the caret at a 1-based line and column.",
+        |call| async move {
+            call.needs_window()?;
+            let raw = call.str("filePath")?;
+            // Opening shows the file to the user: outside the project the user agrees first.
+            let path = call.resolve_readable(&raw).await?;
+            if !path.is_file() {
+                return Err(IdeError::not_found(format!("File {raw} doesn't exist or can't be opened")));
+            }
+            let positive = |name: &str| -> IdeResult<Option<u32>> {
+                match call.opt_i64(name)? {
+                    None => Ok(None),
+                    Some(n) if n < 1 || n > u32::MAX as i64 => {
+                        Err(IdeError::invalid(format!("`{name}` is 1-based and must be at least 1")))
+                    }
+                    Some(n) => Ok(Some(n as u32)),
+                }
+            };
+            let (line, column) = (positive("line")?, positive("column")?);
+            call.ask(McpUiRequest::OpenFile { path: path.into(), line, column }).await?;
+            Ok(Output::text(ide_code::tools::edit::SUCCESS))
+        },
+    )
+    .write()
+    .param(Param::required("filePath", ParamType::String, "Path relative to the project root"))
+    .param(Param::optional("line", ParamType::Integer, "1-based line to put the caret on"))
+    .param(Param::optional("column", ParamType::Integer, "1-based column on that line"))
 }

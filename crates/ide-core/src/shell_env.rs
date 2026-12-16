@@ -7,12 +7,12 @@
 //! and refreshes the cache in the background for the next launch.
 //!
 //! The rest of the shell's environment (API keys, provider switches, SDK homes)
-//! goes to child processes through `ide_core::process::shell_env`. It stays in
+//! goes to child processes through `crate::process::shell_env`. It stays in
 //! memory, never in the cache: it may hold secrets.
 //!
 //! The remote server reads the whole environment afresh on every start
 //! ([`inherit_login_shell_env`]), and Reload Environment reads it again while
-//! running ([`read_login_env_now`], applied by [`crate::environment`]).
+//! running ([`read_login_env_now`], applied by the desktop host).
 
 #[cfg(unix)]
 use std::ffi::{OsStr, OsString};
@@ -36,7 +36,7 @@ pub fn inherit_login_shell_path(identifier: &str) -> Option<impl FnOnce() + use<
             // Slow shell rc files must not delay the first start indefinitely.
             let env = read_login_env(&login_shell(), Duration::from_secs(3))?;
             let fresh = login_path(&env)?;
-            ide_core::process::set_shell_env(env);
+            crate::process::set_shell_env(env);
             if let Some(cache) = &cache {
                 write_cache(cache, &fresh);
             }
@@ -52,7 +52,7 @@ pub fn inherit_login_shell_path(identifier: &str) -> Option<impl FnOnce() + use<
             if let Some(fresh) = login_path(&env) {
                 write_cache(&cache, &fresh);
             }
-            ide_core::process::set_shell_env(env);
+            crate::process::set_shell_env(env);
         });
     })
 }
@@ -93,7 +93,7 @@ pub fn inherit_login_shell_env(identifier: &str) {
             if let (Some(cache), Some(path)) = (&cache, login_path(&env)) {
                 write_cache(cache, &path);
             }
-            ide_core::process::set_shell_env(env);
+            crate::process::set_shell_env(env);
         }
         None => {
             let cached = cache.and_then(|c| std::fs::read_to_string(c).ok()).filter(|p| !p.trim().is_empty());
@@ -153,7 +153,7 @@ const SHELL_OWN: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_"];
 /// The environment of `shell` started as an interactive login shell; PATH included, the
 /// shell's own bookkeeping left out.
 #[cfg(unix)]
-pub(crate) fn read_login_env(shell: &str, timeout: std::time::Duration) -> Option<Vec<(OsString, OsString)>> {
+pub fn read_login_env(shell: &str, timeout: std::time::Duration) -> Option<Vec<(OsString, OsString)>> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
@@ -167,7 +167,7 @@ pub(crate) fn read_login_env(shell: &str, timeout: std::time::Duration) -> Optio
     // they no longer export would come back.
     if let Some(startup) = STARTUP_ENV.get() {
         let now: Vec<OsString> = std::env::vars_os().map(|(k, _)| k).collect();
-        let overlay = ide_core::process::env_overlay();
+        let overlay = crate::process::env_overlay();
         for k in now.iter().chain(overlay.iter().map(|(k, _)| k)) {
             let before = startup.iter().find(|(n, _)| n == k).map(|(_, v)| v);
             if overlay.iter().any(|(o, _)| o == k) || std::env::var_os(k).as_ref() != before {
@@ -179,14 +179,14 @@ pub(crate) fn read_login_env(shell: &str, timeout: std::time::Duration) -> Optio
         }
     }
     // Nor what the last read found that this process lacks: children get it, the shell must not.
-    for (k, _) in ide_core::process::shell_env() {
+    for (k, _) in crate::process::shell_env() {
         cmd.env_remove(k);
     }
-    ide_core::process::prepare(&mut cmd);
+    crate::process::prepare(&mut cmd);
     // An interactive shell takes job control from its inherited terminal. A new session leaves it
     // without a controlling terminal, so it cannot stop its parent's process group with SIGTTIN.
     unsafe {
-        cmd.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
+        cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
     let mut child = cmd
         .args(["-ilc", &format!("printf '{MARK}'; /usr/bin/env -0; printf '{MARK}'")])
@@ -232,13 +232,13 @@ pub(crate) fn read_login_env(shell: &str, timeout: std::time::Duration) -> Optio
 /// changes from here on instead (a program installed while the IDE runs).
 #[cfg(not(unix))]
 pub fn inherit_login_shell_path(_identifier: &str) -> Option<fn()> {
-    ide_core::process::record_startup_registry_env();
+    crate::process::record_startup_registry_env();
     None
 }
 
 #[cfg(not(unix))]
 pub fn inherit_login_shell_env(_identifier: &str) {
-    ide_core::process::record_startup_registry_env();
+    crate::process::record_startup_registry_env();
 }
 
 #[cfg(all(test, unix))]
@@ -275,7 +275,7 @@ mod tests {
 
         // What a read found goes to children, not into the next read: an rc file that no
         // longer exports a variable drops it.
-        ide_core::process::set_shell_env(second);
+        crate::process::set_shell_env(second);
         std::fs::write(&rc, "export OPENIDEA_TEST_SEEN=\"${OPENIDEA_TEST_RC:-unset}\"\n").unwrap();
         let third = read_login_env(&shell, Duration::from_secs(10)).unwrap();
         assert_eq!(get(&third, "OPENIDEA_TEST_RC"), None);
@@ -302,11 +302,7 @@ mod tests {
         };
         let shell_pid = get("OPENIDEA_TEST_PID");
         let shell_sid = get("OPENIDEA_TEST_SID");
-        let test_sid = if cfg!(target_os = "linux") {
-            rustix::process::getsid(None).unwrap().as_raw_nonzero().get()
-        } else {
-            rustix::process::getpgrp().as_raw_nonzero().get()
-        };
+        let test_sid = if cfg!(target_os = "linux") { unsafe { libc::getsid(0) } } else { unsafe { libc::getpgrp() } };
 
         assert_eq!(shell_sid, shell_pid);
         assert_ne!(shell_sid, test_sid);
