@@ -1,98 +1,51 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="src-tauri/icons/source/openidea-wordmark-dark.svg">
-    <img src="src-tauri/icons/source/openidea-wordmark.svg" alt="OpenIDEA" height="56">
-  </picture>
-</p>
+# openidea-code
 
-<p align="center">
-  The IDE you know, rebuilt in Rust.
-</p>
+The search, code insight and refactoring engine of [OpenIDEA](https://github.com/l0ng-ai/openidea)
+as a command-line tool, for coding agents and shells. It opens a project headless — index, language
+servers, documents — and runs the same tools the IDE gives agents over MCP:
 
-<p align="center">
-  English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a>
-</p>
+- search: text, regex, symbols, files
+- code insight: symbol info, references, call hierarchy, fresh diagnostics
+- refactoring: semantic rename (refuses name clashes, including inherited methods), file and
+  folder moves that update imports, reformat, optimize imports, patches
 
-<p align="center">
-  <a href="https://github.com/l0ng-ai/openidea/releases/latest"><b>Download</b></a>
-  &nbsp;·&nbsp;
-  <a href="https://openidea.sh">Docs</a>
-  &nbsp;·&nbsp;
-  <a href="#benchmark">Benchmark</a>
-  &nbsp;·&nbsp;
-  <a href="#plugins">Plugins</a>
-  &nbsp;·&nbsp;
-  <a href="#community">Community</a>
-</p>
+## Install
 
-https://github.com/user-attachments/assets/234dd54c-1255-4b3a-b35c-533d78d737c0
-
-OpenIDEA brings the IntelliJ IDEA way of working — its keymap, its tool windows,
-its search-everything habits — to a native app with a Rust core.
-
-Editor, code insight, debugger, Git, terminal, database and HTTP clients,
-for 60+ languages. Builds for macOS, Windows and Linux.
-
-On macOS you can also install it with Homebrew:
-
-```bash
-brew install --cask l0ng-ai/tap/openidea
+```sh
+brew install spullara/tap/openidea-code      # Apple Silicon Mac or Linux
 ```
 
-## Sponsors
+Or download an archive from the [releases](https://github.com/spullara/openidea/releases)
+(`code-cli-v*`). The macOS binary is signed and notarized.
 
-<table>
-  <tr>
-    <td width="180" align="center"><a href="https://openidea.hualong-ai.com/"><img src=".github/assets/hualong.png" alt="HuaLongAI" width="150"></a></td>
-    <td>Thanks to <strong>HuaLongAI</strong> for sponsoring this project!<br>HuaLongAI is a stable, efficient API relay service for Codex, DeepSeek and Claude models, with 100% direct access to official sources, undiluted models and an average SLA above 99.2%. It offers transparent, token-level billing you can verify line by line, plus enterprise contracts and invoices. <a href="https://openidea.hualong-ai.com/">Sign up through OpenIDEA to get $2 in free credit.</a></td>
-  </tr>
-</table>
+## Use
 
-## Benchmark
+```sh
+openidea-code daemon start                  # keep the index and language servers warm
+openidea-code symbol UserService --limit 5
+openidea-code refs src/app/UserService.java:12:14
+openidea-code rename src/lib.rs:40:8 parse_config load_config --preview
+openidea-code move src/utils/date.ts src/time/
+openidea-code check src/lib.rs
+openidea-code help rename                   # every tool's parameters
+```
 
-Opening [freqtrade](https://github.com/freqtrade/freqtrade) (Python, ~770 files)
-with warm caches, median of 5 runs:
+Language servers are found on `PATH` or under `~/.openidea` (`OPENIDEA_SERVER_HOME`). The agent
+skill in [`.agents/skills/openidea-code`](.agents/skills/openidea-code/SKILL.md) explains the
+commands and the rules for using them well.
 
-|                             | OpenIDEA          | IntelliJ IDEA 2026.2.3 |
-| --------------------------- | ----------------- | ---------------------- |
-| Window with the project     | **0.9 s**         | 3.1 s                  |
-| Ready (CPU settled)         | **1.1 s**         | 13.2 s                 |
-| Memory (USS, all processes) | **169 MB**        | 2011 MB                |
-| CPU time until ready        | **2.4 s**         | 47.9 s                 |
-| Idle CPU                    | **4 %** of a core | 7 % of a core          |
-| Quit                        | **0.3 s**         | 5.9 s                  |
+## Build
 
-A release build of OpenIDEA from `main` and IDEA with default settings and plugins, on
-Windows 11, 32-core AMD, 62 GB RAM.
-IDEA analyses Python more deeply, so "ready" doesn't mean the same work on
-both sides. Both are measured from the outside, the same way: see
-[`perf/compare`](perf/compare) to run it on your machine and projects.
+```sh
+cargo build -p ide-code --bin openidea-code            # target/debug/openidea-code
+cargo build -p ide-code --profile release-cli          # what releases ship
+```
 
-## Plugins
+A release is a `code-cli-v<version>` tag; `.github/workflows/code-cli-release.yml` builds Linux
+(x86_64, aarch64) and macOS (Apple Silicon), and spullara/homebrew-tap picks it up within the hour.
 
-Plugins add actions, completion, quick fixes, tool windows, custom editors,
-themes, file icons and languages. They run as sandboxed WebAssembly components;
-themes, icon themes and languages need no code at all.
+## Origin
 
-Install them from Settings › Plugins, or start your own with
-`openidea-plugin new` — see [Writing OpenIDEA plugins](https://openidea.sh/en/plugins).
-The plugin API is still a preview.
-
-## Community
-
-- [Discord](https://discord.gg/AsZqMgxZm) — questions, feedback and release news.
-- QQ group (ID `959996167`) — scan to join:
-
-  <img src=".github/assets/qq-group-qr.png" alt="OpenIDEA QQ group QR code" width="200">
-
-- WeChat group — scan to join:
-
-  <img src=".github/assets/wechat-group-7.png" alt="WeChat group QR code" width="200">
-
-- Contributing: see [CONTRIBUTING.md](CONTRIBUTING.md) and the [contributor docs](https://openidea.sh/en/contribute/setup).
-
-## License
-
-[Apache 2.0](LICENSE). Bundled third-party assets are listed in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
-
-<sub>Not affiliated with JetBrains. IntelliJ IDEA is a trademark of JetBrains s.r.o.</sub>
+This repository is a fork of OpenIDEA cut down to the CLI and the crates it needs; the desktop
+app, frontend and other crates are in the history before the cut. Apache-2.0, see `LICENSE` and
+`NOTICE`.

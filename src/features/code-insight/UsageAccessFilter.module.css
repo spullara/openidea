@@ -1,9 +1,0 @@
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: var(--space-0-5);
-  flex: none;
-}
-.vertical {
-  flex-direction: column;
-}

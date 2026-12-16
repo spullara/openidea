@@ -1,8 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "src-tauri", "mobile"]
-# Plugins and the guest SDK build for wasm32-wasip2 in their own workspaces.
-exclude = ["sdk", "plugins", "vendor"]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.60"
@@ -21,45 +19,15 @@ ide-index = { path = "crates/ide-index" }
 ide-syntax = { path = "crates/ide-syntax" }
 ide-search = { path = "crates/ide-search" }
 ide-jsonrpc = { path = "crates/ide-jsonrpc" }
-ide-pair = { path = "crates/ide-pair" }
 ide-lsp = { path = "crates/ide-lsp" }
-ide-dap = { path = "crates/ide-dap" }
-ide-vcs = { path = "crates/ide-vcs" }
-ide-svn = { path = "crates/ide-svn" }
-ide-github = { path = "crates/ide-github" }
-ide-terminal = { path = "crates/ide-terminal" }
 ide-run = { path = "crates/ide-run" }
 ide-workspace = { path = "crates/ide-workspace" }
 ide-sdk = { path = "crates/ide-sdk" }
-ide-android = { path = "crates/ide-android" }
 ide-build = { path = "crates/ide-build" }
-ide-analysis = { path = "crates/ide-analysis" }
-ide-coverage = { path = "crates/ide-coverage" }
-ide-profiler = { path = "crates/ide-profiler" }
-ide-http = { path = "crates/ide-http" }
-ide-db = { path = "crates/ide-db" }
-ide-web = { path = "crates/ide-web" }
-ide-spell = { path = "crates/ide-spell" }
-ide-agent = { path = "crates/ide-agent" }
-ide-clipboard = { path = "crates/ide-clipboard" }
-ide-drag-out = { path = "crates/ide-drag-out" }
-ide-fonts = { path = "crates/ide-fonts" }
-ide-ssh = { path = "crates/ide-ssh" }
-ide-remote = { path = "crates/ide-remote" }
-ide-host = { path = "crates/ide-host" }
 ide-code = { path = "crates/ide-code" }
-ide-command = { path = "crates/ide-command" }
-ide-mcp = { path = "crates/ide-mcp" }
-ide-scaffold = { path = "crates/ide-scaffold" }
-ide-notebook = { path = "crates/ide-notebook" }
 ide-extension = { path = "crates/ide-extension" }
-ide-plugin = { path = "crates/ide-plugin" }
-ide-cli = { path = "crates/ide-cli" }
-ide-jvm-attach = { path = "crates/ide-jvm-attach" }
 ide-jvm-inspect = { path = "crates/ide-jvm-inspect" }
-ide-jdwp = { path = "crates/ide-jdwp" }
-ide-heap = { path = "crates/ide-heap" }
-ide-streams = { path = "crates/ide-streams" }
+ide-http = { path = "crates/ide-http" }
 
 # serialization & IPC typing
 serde = { version = "1", features = ["derive"] }
@@ -171,8 +139,3 @@ strip = "debuginfo"
 [profile.release-cli]
 inherits = "release"
 codegen-units = 16
-
-# tauri-plugin-mcp-bridge 0.13.2 (debug-only E2E bridge) pins `tauri ~2.12`; this copy only widens
-# that requirement to 2.13. Drop it once a release supporting tauri 2.13 is published.
-[patch.crates-io]
-tauri-plugin-mcp-bridge = { path = "vendor/tauri-plugin-mcp-bridge" }
