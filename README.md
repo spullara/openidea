@@ -42,7 +42,7 @@ cargo build -p ide-code --profile release-cli          # what releases ship
 ```
 
 A release is a `code-cli-v<version>` tag; `.github/workflows/code-cli-release.yml` builds Linux
-(x86_64, aarch64) and macOS (Apple Silicon), and spullara/homebrew-tap picks it up within the hour.
+(x86_64, aarch64) and macOS (Apple Silicon), and spullara/homebrew-tap picks it up within about 10 minutes.
 
 ## Origin
 

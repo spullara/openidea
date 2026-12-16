@@ -39,7 +39,7 @@ jobs:
           gh release create "$TAG" --target "$GITHUB_SHA" --title "openidea-code ${TAG#code-cli-}" --notes "$(cat <<'EOF'
           The OpenIDEA search, code insight and refactoring tools from a shell.
 
-          Install with Homebrew (Apple Silicon Mac, or Linux x86_64 or aarch64); spullara/homebrew-tap picks up a release within the hour:
+          Install with Homebrew (Apple Silicon Mac, or Linux x86_64 or aarch64); spullara/homebrew-tap picks up a release within about 10 minutes:
 
           ```sh
           brew install spullara/tap/openidea-code
