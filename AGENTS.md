@@ -43,4 +43,4 @@ and its frontend are gone and out of scope.
 Tag `code-cli-v<version>` and push the tag to `fork` (spullara/openidea). The workflow builds Linux
 x86_64 and aarch64 on hosted runners and macOS aarch64 on the self-hosted Mac (`m1mac`), signs it
 with rcodesign (no keychain), notarizes it, and publishes all archives together. The
-`--version` output comes from the tag. spullara/homebrew-tap updates its formula within about 10 minutes.
+`--version` output comes from the tag. The release then writes the formula in spullara/homebrew-tap (deploy key `HOMEBREW_TAP_DEPLOY_KEY`; it pushes only when the formula changed).
