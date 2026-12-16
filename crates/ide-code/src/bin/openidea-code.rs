@@ -48,6 +48,8 @@ struct Options {
     project: Option<PathBuf>,
     pretty: bool,
     no_daemon: bool,
+    /// The tools' own output instead of the compact form.
+    full: bool,
 }
 
 fn main() {
@@ -75,7 +77,7 @@ fn usage_error(message: impl Into<String>) -> Failure {
 }
 
 fn run(args: Vec<String>) -> Result<i32, Failure> {
-    let mut options = Options { project: None, pretty: false, no_daemon: false };
+    let mut options = Options { project: None, pretty: false, no_daemon: false, full: false };
     let mut rest = args.into_iter().peekable();
     while let Some(arg) = rest.peek() {
         match arg.as_str() {
@@ -93,6 +95,10 @@ fn run(args: Vec<String>) -> Result<i32, Failure> {
             }
             "--no-daemon" => {
                 options.no_daemon = true;
+                rest.next();
+            }
+            "--full" => {
+                options.full = true;
                 rest.next();
             }
             "-h" | "--help" => {
@@ -116,6 +122,7 @@ fn run(args: Vec<String>) -> Result<i32, Failure> {
         match word.as_str() {
             "--pretty" => options.pretty = true,
             "--no-daemon" => options.no_daemon = true,
+            "--full" => options.full = true,
             _ => words.push(word),
         }
     }
@@ -205,6 +212,7 @@ usage:
 options:
   -C, --project <dir>   the project (default: the Git root above the current folder, or the folder)
   --pretty              indent JSON output
+  --full                the tools' own JSON: absolute paths, start and end positions, nulls
   --no-daemon           run in this process even when the project's daemon runs
 
 tools:
@@ -212,7 +220,8 @@ tools:
 Required parameters may come positionally, in order; a file position may be written
 `path:line:column` (1-based, UTF-16 column). Booleans: `--flag`, `--no-flag`. Lists:
 repeat the flag. A value `-` reads standard input; `patch` reads it when piped.
-Paths are relative to the project root."
+Paths are relative to the project root. Output is compact JSON: a position is
+`\"at\": \"path:line:column\"`, the format the commands take."
     );
 }
 
@@ -452,7 +461,7 @@ fn execute(options: &Options, tool: &str, args: Value) -> Result<i32, Failure> {
     if !options.no_daemon
         && let Some(reply) = daemon_request(&base, &root, &json!({ "tool": tool, "args": args }))
     {
-        return finish(reply, options.pretty);
+        return finish(reply, options, &root);
     }
     init_process(&base, "warn");
     let (home, languages) = open_home(&base)?;
@@ -469,7 +478,7 @@ fn execute(options: &Options, tool: &str, args: Value) -> Result<i32, Failure> {
         session.close().await;
         Ok::<_, Failure>(reply_of(result))
     })?;
-    finish(result, options.pretty)
+    finish(result, options, &root)
 }
 
 fn reply_of(result: Result<String, IdeError>) -> Value {
@@ -479,12 +488,19 @@ fn reply_of(result: Result<String, IdeError>) -> Value {
     }
 }
 
-fn finish(reply: Value, pretty: bool) -> Result<i32, Failure> {
+fn finish(reply: Value, options: &Options, root: &Path) -> Result<i32, Failure> {
     if reply["ok"].as_bool() == Some(true) {
         let output = reply["output"].as_str().unwrap_or("");
-        print_output(output, pretty);
+        let parsed = serde_json::from_str::<Value>(output).ok();
         // A tool that answers `ok: false` (a refused rename) prints why on stdout; still a failure.
-        let refused = serde_json::from_str::<Value>(output).is_ok_and(|v| v["ok"] == false);
+        let refused = parsed.as_ref().is_some_and(|v| v["ok"] == false);
+        match parsed {
+            Some(value) if !options.full => {
+                let value = ide_code::compact::compact(value, root);
+                print_output(&serde_json::to_string(&value).unwrap_or_default(), options.pretty);
+            }
+            _ => print_output(output, options.pretty),
+        }
         Ok(if refused { 1 } else { 0 })
     } else {
         Err(Failure::Tool(reply["error"].as_str().unwrap_or("the call failed").to_owned()))
@@ -500,7 +516,7 @@ fn daemon(_: &Options, _: &[String]) -> Result<i32, Failure> {
 
 #[cfg(not(unix))]
 fn serve(_: &[String]) -> Result<i32, Failure> {
-    daemon(&Options { project: None, pretty: false, no_daemon: true }, &[])
+    daemon(&Options { project: None, pretty: false, no_daemon: true, full: false }, &[])
 }
 
 /// Sends one request to the project's daemon; `None` when no daemon answers.

@@ -73,7 +73,10 @@ The project is `-C <dir>`, else the Git root above the current folder. Paths are
 - Booleans: `--preview`, `--no-include-declaration`. Lists: repeat the flag
   (`--paths 'src/**' --paths '!**/test/**'`).
 - `-` as a value reads stdin. `call <tool> '<json>'` passes raw JSON arguments.
-- Output is the tool's JSON (or text) on stdout; `--pretty` indents it. Errors go to stderr with
+- Output is compact JSON (or text) on stdout. A position is `"at": "path:line:column"`,
+  relative to the project and in the form the commands take, so pass it straight to `refs`,
+  `info`, `calls` or `rename`. `text` is the matched line (a long one cut around the match).
+  `--full` prints the tools' own JSON; `--pretty` indents. Errors go to stderr with
   exit code 1 (2 for a bad command line). A result with `ok: false` (a refused rename, with
   `candidates`, `conflicts` or an `error.hint`) is printed on stdout and also exits 1.
 

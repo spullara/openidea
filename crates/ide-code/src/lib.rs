@@ -4,6 +4,7 @@
 //! `openidea-code` command runs them on a [`headless`] project.
 
 pub mod cli;
+pub mod compact;
 pub mod formatter;
 pub mod headless;
 pub mod metals;
