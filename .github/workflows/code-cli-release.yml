@@ -204,8 +204,7 @@ jobs:
         run: gh release upload "$TAG" dist/* --clobber
 
   # Writes the formula in spullara/homebrew-tap right after publishing, and pushes only when it
-  # changed. The deploy key can write to the tap and nothing else; without it the tap's own
-  # schedule picks the release up later.
+  # changed. The deploy key can write to the tap and nothing else.
   homebrew:
     permissions:
       contents: read
@@ -218,7 +217,7 @@ jobs:
         id: key
         run: |
           if [ -z "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
-            echo "::notice::HOMEBREW_TAP_DEPLOY_KEY is not set: the tap's schedule updates the formula"
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY is not set: the Homebrew formula is not updated"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
