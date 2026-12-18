@@ -240,7 +240,10 @@ pub fn find_references() -> Tool {
                 classified.retain(|c| inside(&c["location"]));
             }
             let classified = page.take(classified, &mut serde_json::Map::new());
-            let locations = page.take(locations, map);
+            let mut locations = page.take(locations, map);
+            if call.flag("lineText", false)? {
+                line_texts(&call, &mut locations).await?;
+            }
             map.insert("locations".into(), locations.into());
             map.insert("classified".into(), classified.into());
         }
@@ -250,9 +253,40 @@ pub fn find_references() -> Tool {
     .param(Param::required("line", ParamType::Integer, "1-based line"))
     .param(Param::required("column", ParamType::Integer, "1-based UTF-16 column"))
     .param(Param::optional("includeDeclaration", ParamType::Boolean, "Include declarations (default true)"))
+    .param(Param::optional("lineText", ParamType::Boolean, "Give each location the text of its line (default false)"))
     .param(super::search::paths_param())
     .param(Param::optional("limit", ParamType::Integer, "References to return at most (default 100)"))
     .param(Param::optional("offset", ParamType::Integer, crate::page::OFFSET))
+}
+
+/// Sets `text`, the line, on reference `locations` (`path` and 1-based `range`) in project files.
+async fn line_texts(call: &Call, locations: &mut [serde_json::Value]) -> IdeResult<()> {
+    let mut order: Vec<usize> = (0..locations.len()).collect();
+    order.sort_by(|a, b| locations[*a]["path"].as_str().cmp(&locations[*b]["path"].as_str()));
+    let files: Vec<Vec<usize>> =
+        order.chunk_by(|a, b| locations[*a]["path"] == locations[*b]["path"]).map(<[usize]>::to_vec).collect();
+    for in_file in files {
+        if call.cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        let Some(path) = locations[in_file[0]]["path"].as_str().filter(|p| !ide_core::is_virtual_uri(p)) else {
+            continue;
+        };
+        let Ok(text) = call.backend().read_text(PathBuf::from(path)).await else { continue };
+        let lines: Vec<&str> = text.split('\n').collect();
+        for i in in_file {
+            let start = &locations[i]["range"]["start"];
+            let end = &locations[i]["range"]["end"];
+            let (Some(line), Some(col)) = (start["line"].as_u64(), start["col"].as_u64()) else { continue };
+            let Some(row) = lines.get(line as usize - 1) else { continue };
+            let row = row.strip_suffix('\r').unwrap_or(row);
+            let from = col as usize - 1;
+            let to =
+                if end["line"] == start["line"] { end["col"].as_u64().map_or(from, |c| c as usize - 1) } else { from };
+            locations[i]["text"] = super::search::snippet(row, from, to).into();
+        }
+    }
+    Ok(())
 }
 
 /// References `find_references` lists by default.
@@ -332,14 +366,27 @@ pub fn get_call_hierarchy() -> Tool {
     .param(Param::required("column", ParamType::Integer, "1-based UTF-16 column"))
     .param(Param::optional("direction", ParamType::String, "incoming (callers, default) or outgoing (callees)"))
     .param(super::search::paths_param())
+    .param(Param::optional(
+        "callSites",
+        ParamType::Integer,
+        "Call sites shown per item (default 3, at most 100); callSiteCount gives the total when there are more",
+    ))
+    .param(Param::optional(
+        "includeExternal",
+        ParamType::Boolean,
+        "Include functions in libraries and the SDK, such as JDK methods an outgoing call reaches (default false; \
+         externalOmitted counts them)",
+    ))
     .param(Param::optional("limit", ParamType::Integer, "Items to return at most (default 100)"))
     .param(Param::optional("offset", ParamType::Integer, crate::page::OFFSET))
 }
 
 /// Items `get_call_hierarchy` lists by default.
 const CALLS_LIMIT: usize = 100;
-/// Call sites shown per item; `callSiteCount` gives the total when there are more.
-const MAX_CALL_SITES: usize = 20;
+/// Call sites shown per item by default; `callSiteCount` gives the total when there are more.
+const CALL_SITES: usize = 3;
+/// The most call sites `callSites` may ask for.
+const MAX_CALL_SITES: usize = 100;
 const CALLS_TIMED_OUT: &str = "call hierarchy timed out; retry when analysis finishes";
 
 async fn call_hierarchy(call: Call) -> IdeResult<Output> {
@@ -350,6 +397,12 @@ async fn call_hierarchy(call: Call) -> IdeResult<Output> {
     };
     let page = crate::page::Page::of(&call, CALLS_LIMIT)?;
     let paths = super::search::PathScope::of(&call)?;
+    let sites = match call.opt_i64("callSites")? {
+        None => CALL_SITES,
+        Some(n) if n < 0 => return Err(IdeError::invalid("callSites must be >= 0")),
+        Some(n) => (n as usize).min(MAX_CALL_SITES),
+    };
+    let include_external = call.flag("includeExternal", false)?;
     let path = call.resolve_readable(&call.str("filePath")?).await?;
     let opened = open_at(&call, path).await?;
     let hierarchy_at = |pos| {
@@ -376,17 +429,27 @@ async fn call_hierarchy(call: Call) -> IdeResult<Output> {
     if !paths.is_all() {
         found.items.retain(|i| i.uri.is_none() && paths.matches_path(&i.path.0));
     }
+    let before = found.items.len();
+    if !include_external {
+        let roots = project_roots(&call);
+        found.items.retain(|i| !external(&roots, i.uri.as_deref(), &i.path.0));
+    }
+    let external = before - found.items.len();
     let incomplete = found.incomplete;
-    let (mut root, items) = call_items(found, |p| call.display(p));
+    let (mut root, items) = call_items(found, sites, |p| call.display(p));
     let mut out = serde_json::Map::new();
     let mut items = page.take(items, &mut out);
-    // One file in memory at a time, as `search::fill_lines` reads them.
-    let mut places: Vec<&mut Place> = root
-        .iter_mut()
-        .chain(&mut items)
-        .flat_map(|i| std::iter::once(&mut i.at).chain(&mut i.call_sites))
-        .filter(|place| place.file.is_some())
-        .collect();
+    let places = root.iter_mut().chain(&mut items).flat_map(|i| std::iter::once(&mut i.at).chain(&mut i.call_sites));
+    fill_places(&call, places.collect()).await?;
+    if external > 0 {
+        out.insert("externalOmitted".into(), external.into());
+    }
+    Output::json(CallHierarchyOutput { root, items, page: out, incomplete })
+}
+
+/// Fills the line text of `places` in project files, one file in memory at a time.
+async fn fill_places(call: &Call, places: Vec<&mut Place>) -> IdeResult<()> {
+    let mut places: Vec<&mut Place> = places.into_iter().filter(|place| place.file.is_some()).collect();
     places.sort_by(|a, b| a.file.cmp(&b.file));
     for in_file in places.chunk_by_mut(|a, b| a.file == b.file) {
         if call.cancel.is_cancelled() {
@@ -397,7 +460,7 @@ async fn call_hierarchy(call: Call) -> IdeResult<Output> {
             fill_line_texts(in_file, &text);
         }
     }
-    Output::json(CallHierarchyOutput { root, items, page: out, incomplete })
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -446,22 +509,14 @@ struct Place {
 
 /// The root and the items of `h`, sorted by file and position, with call sites in source
 /// order, at most [`MAX_CALL_SITES`] per item. Library items show their URI.
-fn call_items(h: CallHierarchy, display: impl Fn(&Path) -> String) -> (Option<CallItem>, Vec<CallItem>) {
+fn call_items(h: CallHierarchy, sites: usize, display: impl Fn(&Path) -> String) -> (Option<CallItem>, Vec<CallItem>) {
     let CallHierarchy { root, items, .. } = h;
     // A file path, or the URI of a virtual document, which has no lines to read here.
     let target = |path: &Path, uri: Option<&String>| match uri {
         Some(uri) => (None, uri.clone()),
         None => (Some(path.to_path_buf()), display(path)),
     };
-    let place = |(file, file_path): (Option<PathBuf>, String), r: Range| Place {
-        file_path,
-        start_line: r.start.line + 1,
-        start_column: r.start.col + 1,
-        end_line: r.end.line + 1,
-        end_column: r.end.col + 1,
-        line_text: None,
-        file,
-    };
+    let place = |(file, file_path): (Option<PathBuf>, String), r: Range| place(file, file_path, r);
     let convert = |i: HierarchyItem| {
         let at = target(&i.path.0, i.uri.as_ref());
         let sites_in = match &i.from_path {
@@ -471,13 +526,13 @@ fn call_items(h: CallHierarchy, display: impl Fn(&Path) -> String) -> (Option<Ca
             }
             None => at.clone(),
         };
-        let mut sites = i.from_ranges;
-        sites.sort();
-        sites.dedup();
-        let count = sites.len();
+        let mut ranges = i.from_ranges;
+        ranges.sort();
+        ranges.dedup();
+        let count = ranges.len();
         CallItem {
-            call_sites: sites.into_iter().take(MAX_CALL_SITES).map(|r| place(sites_in.clone(), r)).collect(),
-            call_site_count: (count > MAX_CALL_SITES).then_some(count),
+            call_sites: ranges.into_iter().take(sites).map(|r| place(sites_in.clone(), r)).collect(),
+            call_site_count: (count > sites).then_some(count),
             at: place(at, i.selection_range),
             name: i.name,
             kind: i.kind,
@@ -510,10 +565,199 @@ fn fill_line_texts(places: &mut [&mut Place], text: &str) {
 /// The innermost function, method or constructor of `outline` whose extent holds `pos`,
 /// as the IDE's Call Hierarchy finds it.
 fn enclosing_callable(outline: &[OutlineItem], pos: Pos) -> Option<&OutlineItem> {
+    enclosing(outline, pos, |k| matches!(k, SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor))
+}
+
+/// A range in `file_path` (a project path as the tools show it, or a library URI).
+fn place(file: Option<PathBuf>, file_path: String, r: Range) -> Place {
+    Place {
+        file_path,
+        start_line: r.start.line + 1,
+        start_column: r.start.col + 1,
+        end_line: r.end.line + 1,
+        end_column: r.end.col + 1,
+        line_text: None,
+        file,
+    }
+}
+
+const LOCATIONS_LIMIT: usize = 100;
+const GOTO_TIMED_OUT: &str = "the language server did not answer in time; retry when analysis finishes";
+
+fn position_params(tool: Tool) -> Tool {
+    tool.param(Param::required("filePath", ParamType::String, "Path relative to the project root"))
+        .param(Param::required("line", ParamType::Integer, "1-based line"))
+        .param(Param::required("column", ParamType::Integer, "1-based UTF-16 column"))
+}
+
+pub fn go_to_definition() -> Tool {
+    position_params(Tool::new(
+        "go_to_definition",
+        "Where the symbol at the position is defined, from the language server: each target's position and line. \
+         `kind` asks for the declaration or the definition of the symbol's type instead. Targets in libraries show \
+         a URI. Positions are 1-based UTF-16.",
+        |call| async move {
+            let kind = match call.opt_str("kind")?.as_deref() {
+                None | Some("definition") => GotoKind::Definition,
+                Some("declaration") => GotoKind::Declaration,
+                Some("type") => GotoKind::TypeDefinition,
+                Some(_) => return Err(IdeError::invalid("kind must be definition, declaration or type")),
+            };
+            locations(&call, kind, true).await
+        },
+    ))
+    .param(Param::optional(
+        "kind",
+        ParamType::String,
+        "definition (default), declaration, or type: the symbol's type",
+    ))
+}
+
+pub fn find_implementations() -> Tool {
+    position_params(Tool::new(
+        "find_implementations",
+        "Implementations of the interface, abstract class or method at the position: the classes that implement or \
+         extend it, the methods that implement or override it. From the language server, so a method of the same \
+         name in an unrelated class is not listed. Positions are 1-based UTF-16.",
+        |call| async move {
+            let external = call.flag("includeExternal", false)?;
+            locations(&call, GotoKind::Implementation, external).await
+        },
+    ))
+    .param(Param::optional(
+        "includeExternal",
+        ParamType::Boolean,
+        "Include implementations in libraries and the SDK (default false; externalOmitted counts them)",
+    ))
+    .param(super::search::paths_param())
+    .param(Param::optional("limit", ParamType::Integer, "Items to return at most (default 100)"))
+    .param(Param::optional("offset", ParamType::Integer, crate::page::OFFSET))
+}
+
+/// The `kind` targets of the symbol at the call's position, with their lines.
+async fn locations(call: &Call, kind: GotoKind, include_external: bool) -> IdeResult<Output> {
+    let page = crate::page::Page::of(call, LOCATIONS_LIMIT)?;
+    let paths = super::search::PathScope::of(call)?;
+    let path = call.resolve_readable(&call.str("filePath")?).await?;
+    let opened = open_at(call, path).await?;
+    let request = crate::tool::request_id();
+    let work = call.backend().goto(opened.doc, opened.pos, kind, None);
+    let mut found = race(call, request, work, GOTO_TIMED_OUT).await?;
+    found.sort_by(|a, b| (&a.path.0, a.range.start).cmp(&(&b.path.0, b.range.start)));
+    found.dedup_by(|a, b| a.path.0 == b.path.0 && a.range.start == b.range.start);
+    let before = found.len();
+    let roots = project_roots(call);
+    found.retain(|l| include_external || !external(&roots, l.uri.as_deref(), &l.path.0));
+    let external = before - found.len();
+    found.retain(|l| l.uri.is_some() || paths.is_all() || paths.matches_path(&l.path.0));
+    let places: Vec<Place> = found
+        .into_iter()
+        .map(|l| match l.uri {
+            Some(uri) => place(None, uri, l.range),
+            None => place(Some(l.path.0.clone()), call.display(&l.path.0), l.range),
+        })
+        .collect();
+    let mut out = serde_json::Map::new();
+    let mut places = page.take(places, &mut out);
+    fill_places(call, places.iter_mut().collect()).await?;
+    if external > 0 {
+        out.insert("externalOmitted".into(), external.into());
+    }
+    out.insert("items".into(), serde_json::to_value(places).map_err(|e| IdeError::internal(e.to_string()))?);
+    Output::json(out)
+}
+
+pub fn get_type_hierarchy() -> Tool {
+    position_params(Tool::new(
+        "get_type_hierarchy",
+        "Subtypes (the types that extend or implement it, default) or supertypes of the type at the position, from \
+         the language server's type hierarchy. A position inside a type's body means that type. One level per \
+         call: to go deeper, call again at an item's position. Library types show a URI. Positions are 1-based UTF-16.",
+        type_hierarchy,
+    ))
+    .param(Param::optional("direction", ParamType::String, "subtypes (default) or supertypes"))
+    .param(Param::optional(
+        "includeExternal",
+        ParamType::Boolean,
+        "Include library and SDK types (default: true for supertypes, false for subtypes)",
+    ))
+}
+
+async fn type_hierarchy(call: Call) -> IdeResult<Output> {
+    let direction = match call.opt_str("direction")?.as_deref() {
+        None | Some("subtypes") => HierarchyDirection::Outgoing,
+        Some("supertypes") => HierarchyDirection::Incoming,
+        Some(_) => return Err(IdeError::invalid("direction must be subtypes or supertypes")),
+    };
+    let include_external = call.flag("includeExternal", direction == HierarchyDirection::Incoming)?;
+    let path = call.resolve_readable(&call.str("filePath")?).await?;
+    let opened = open_at(&call, path).await?;
+    let hierarchy_at = |pos| {
+        let request = crate::tool::request_id();
+        let work = call.backend().type_hierarchy(request, opened.doc, pos, direction);
+        race(&call, request, work, GOTO_TIMED_OUT)
+    };
+    let found = match hierarchy_at(opened.pos).await {
+        Err(e) if e.kind == ErrorKind::NotFound => {
+            let outline = tokio::select! {
+                outline = call.backend().outline(opened.doc) => outline?,
+                _ = call.cancel.cancelled() => return Err(IdeError::cancelled()),
+            };
+            let at = enclosing(&outline, opened.pos, |k| k.is_type_like()).map(|f| f.selection_range.start);
+            let Some(at) = at.filter(|at| *at != opened.pos) else {
+                let Pos { line, col } = opened.pos;
+                return Err(IdeError::not_found(format!("no type at {}:{}", line + 1, col + 1)));
+            };
+            hierarchy_at(at).await?
+        }
+        result => result?,
+    };
+    let before = found.len();
+    let roots = project_roots(&call);
+    let mut items: Vec<CallItem> = found
+        .into_iter()
+        .filter(|i| include_external || !external(&roots, i.uri.as_deref(), &i.path.0))
+        .map(|i| CallItem {
+            at: match i.uri {
+                Some(uri) => place(None, uri, i.selection_range),
+                None => place(Some(i.path.0.clone()), call.display(&i.path.0), i.selection_range),
+            },
+            name: i.name,
+            kind: i.kind,
+            detail: i.detail,
+            call_sites: Vec::new(),
+            call_site_count: None,
+        })
+        .collect();
+    let external = before - items.len();
+    items.sort_by(|a, b| (&a.at.file_path, a.at.start_line).cmp(&(&b.at.file_path, b.at.start_line)));
+    fill_places(&call, items.iter_mut().map(|i| &mut i.at).collect()).await?;
+    let mut out = serde_json::Map::new();
+    out.insert("items".into(), serde_json::to_value(items).map_err(|e| IdeError::internal(e.to_string()))?);
+    if external > 0 {
+        out.insert("externalOmitted".into(), external.into());
+    }
+    Output::json(out)
+}
+
+/// The folders whose files are the project's own: its root, content roots and attached projects.
+fn project_roots(call: &Call) -> Vec<PathBuf> {
+    let mut roots = vec![call.root().to_path_buf()];
+    roots.extend(call.project().content_roots());
+    roots.extend(crate::tool::attached_projects(call.root()));
+    roots
+}
+
+/// Whether a target is in a library or the SDK: a URI (a jar's class), or a file outside
+/// `roots` (a Cargo registry crate, the Rust standard library).
+fn external(roots: &[PathBuf], uri: Option<&str>, path: &Path) -> bool {
+    uri.is_some() || !roots.iter().any(|r| path.starts_with(r))
+}
+
+/// The innermost item of `outline` whose extent holds `pos` and whose kind `wanted` accepts.
+fn enclosing(outline: &[OutlineItem], pos: Pos, wanted: fn(SymbolKind) -> bool) -> Option<&OutlineItem> {
     let item = outline.iter().find(|i| i.range.start <= pos && pos <= i.range.end)?;
-    enclosing_callable(&item.children, pos).or_else(|| {
-        matches!(item.kind, SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor).then_some(item)
-    })
+    enclosing(&item.children, pos, wanted).or_else(|| wanted(item.kind).then_some(item))
 }
 
 fn mcp_position(text: &str, line: i64, column: i64) -> IdeResult<Pos> {
@@ -563,7 +807,7 @@ mod tests {
             item("price", "/p/src/lib.rs", 10, Vec::new()),
             vec![item("main", "/p/src/main.rs", 2, vec![range(4, 8, 4, 13)])],
         );
-        let (root, items) = call_items(h, shown);
+        let (root, items) = call_items(h, CALL_SITES, shown);
         let root = serde_json::to_value(root.unwrap()).unwrap();
         assert_eq!(
             root,
@@ -582,7 +826,8 @@ mod tests {
     fn outgoing_call_sites_are_in_the_file_ide_lsp_names() {
         let mut price = item("price", "/p/src/lib.rs", 10, vec![range(4, 8, 4, 13)]);
         price.from_path = Some(PathBuf::from("/p/src/main.rs").into());
-        let (_, items) = call_items(hierarchy(item("main", "/p/src/main.rs", 2, Vec::new()), vec![price]), shown);
+        let (_, items) =
+            call_items(hierarchy(item("main", "/p/src/main.rs", 2, Vec::new()), vec![price]), CALL_SITES, shown);
         assert_eq!(items[0].at.file_path, "src/lib.rs");
         assert_eq!(items[0].call_sites[0].file_path, "src/main.rs");
         assert_eq!(items[0].call_sites[0].file.as_deref(), Some(Path::new("/p/src/main.rs")));
@@ -596,7 +841,7 @@ mod tests {
         let mut called_from_library = item("parse", "/p/src/a.rs", 3, vec![range(1, 0, 1, 4)]);
         called_from_library.from_path = Some(PathBuf::from("jdt://contents/lib.jar/Caller.class").into());
         let h = hierarchy(item("main", "/p/src/main.rs", 2, Vec::new()), vec![library, called_from_library]);
-        let (_, items) = call_items(h, shown);
+        let (_, items) = call_items(h, CALL_SITES, shown);
         assert_eq!(items[0].at.file_path, "jar:file:///lib.jar!/Str.class");
         assert_eq!(items[0].at.file, None, "no line text for a library item");
         assert_eq!(items[0].call_sites[0].file_path, "src/main.rs");
@@ -614,29 +859,29 @@ mod tests {
                 item("a", "/p/src/a.rs", 5, Vec::new()),
             ],
         );
-        let (_, items) = call_items(h, shown);
+        let (_, items) = call_items(h, CALL_SITES, shown);
         assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
     }
 
     #[test]
     fn call_sites_are_capped_with_their_count() {
-        let sites = (0..MAX_CALL_SITES as u32 + 5).map(|l| range(l, 0, l, 1)).collect();
+        let sites = (0..CALL_SITES as u32 + 5).map(|l| range(l, 0, l, 1)).collect();
         let h = hierarchy(item("price", "/p/src/lib.rs", 10, Vec::new()), vec![item("main", "/p/a.rs", 0, sites)]);
-        let (_, items) = call_items(h, shown);
-        assert_eq!(items[0].call_sites.len(), MAX_CALL_SITES);
-        assert_eq!(items[0].call_site_count, Some(MAX_CALL_SITES + 5));
+        let (_, items) = call_items(h, CALL_SITES, shown);
+        assert_eq!(items[0].call_sites.len(), CALL_SITES);
+        assert_eq!(items[0].call_site_count, Some(CALL_SITES + 5));
         let one = hierarchy(
             item("price", "/p/src/lib.rs", 10, Vec::new()),
             vec![item("main", "/p/a.rs", 0, vec![range(1, 0, 1, 1)])],
         );
-        assert_eq!(call_items(one, shown).1[0].call_site_count, None);
+        assert_eq!(call_items(one, CALL_SITES, shown).1[0].call_site_count, None);
     }
 
     #[test]
     fn call_sites_are_in_source_order_without_duplicates() {
         let sites = vec![range(5, 0, 5, 1), range(1, 4, 1, 5), range(5, 0, 5, 1), range(1, 2, 1, 3)];
         let h = hierarchy(item("price", "/p/src/lib.rs", 10, Vec::new()), vec![item("main", "/p/a.rs", 0, sites)]);
-        let (_, items) = call_items(h, shown);
+        let (_, items) = call_items(h, CALL_SITES, shown);
         let at: Vec<_> = items[0].call_sites.iter().map(|s| (s.start_line, s.start_column)).collect();
         assert_eq!(at, [(2, 3), (2, 5), (6, 1)]);
         assert_eq!(items[0].call_site_count, None);
@@ -645,7 +890,7 @@ mod tests {
     #[test]
     fn line_text_is_cut_from_the_line_of_each_place() {
         let h = hierarchy(item("price", "/p/src/lib.rs", 3, vec![range(0, 4, 0, 9), range(1, 0, 3, 1)]), Vec::new());
-        let mut root = call_items(h, shown).0.unwrap();
+        let mut root = call_items(h, CALL_SITES, shown).0.unwrap();
         let mut places: Vec<&mut Place> = std::iter::once(&mut root.at).chain(&mut root.call_sites).collect();
         fill_line_texts(&mut places, "    price();\r\nfn other() {\n\nfn price() {}");
         assert_eq!(root.at.line_text.as_deref(), Some("fn price() {}"));

@@ -5,9 +5,11 @@ as a command-line tool, for coding agents and shells. It opens a project headles
 servers, documents — and runs the same tools the IDE gives agents over MCP:
 
 - search: text, regex, symbols, files
-- code insight: symbol info, references, call hierarchy, fresh diagnostics
-- refactoring: semantic rename (refuses name clashes, including inherited methods), file and
-  folder moves that update imports, reformat, optimize imports, patches
+- code insight: symbol info, go to definition, references, implementations, call and type
+  hierarchy, fresh diagnostics
+- refactoring: semantic rename (refuses name clashes, including inherited methods), extract
+  method / variable / constant / field and the server's other code actions, file and folder
+  moves that update imports, reformat, optimize imports, patches
 
 ## Install
 
@@ -21,10 +23,12 @@ Or download an archive from the [releases](https://github.com/spullara/openidea/
 ## Use
 
 ```sh
-openidea-code daemon start                  # keep the index and language servers warm
-openidea-code symbol UserService --limit 5
-openidea-code refs src/app/UserService.java:12:14
+openidea-code symbol UserService --text     # the first call starts the project's daemon
+openidea-code refs src/app/UserService.java:12:14 --line-text --text
+openidea-code impl src/app/Store.java:20:10 --text
 openidea-code rename src/lib.rs:40:8 parse_config load_config --preview
+openidea-code actions src/app/Cart.java:42:20 --end-line 42 --end-column 51 \
+  --apply "Extract to method" --name taxFor
 openidea-code move src/utils/date.ts src/time/
 openidea-code check src/lib.rs
 openidea-code help rename                   # every tool's parameters

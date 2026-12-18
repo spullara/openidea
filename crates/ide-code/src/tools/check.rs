@@ -5,6 +5,7 @@ use crate::project::blocking;
 use crate::tool::{Call, CallTool as Tool, Output, Param, ParamType};
 use crate::util::problem;
 use crate::util::timeout;
+use ide_core::event::ServerStatus;
 use ide_core::{IdeError, IdeResult, Severity};
 use ide_lsp::DocumentCheck;
 use serde_json::{Value, json};
@@ -72,9 +73,12 @@ async fn check_one(call: &Call, path: PathBuf, limit: Duration, errors_only: boo
     }
     match check(call, &path, limit).await {
         Ok((check, dirty, text)) => {
+            // A server that is not installed says nothing about a file another server checked.
+            let any_checked = check.servers.iter().any(|s| s.checked);
             let servers: Vec<Value> = check
                 .servers
                 .iter()
+                .filter(|s| !(any_checked && s.status == ServerStatus::Missing))
                 .map(|s| {
                     let mut v = json!({ "name": s.name, "status": s.status, "checked": s.checked });
                     if let Some(m) = &s.message {
@@ -115,7 +119,7 @@ fn file_status(check: &DocumentCheck) -> &'static str {
         "noLanguageServer"
     } else if !check.servers.iter().any(|s| s.checked) {
         "serverUnavailable"
-    } else if check.servers.iter().all(|s| s.checked && !s.incomplete) {
+    } else if check.servers.iter().all(|s| (s.checked && !s.incomplete) || s.status == ServerStatus::Missing) {
         "checked"
     } else {
         "incomplete"
@@ -151,7 +155,6 @@ async fn check(call: &Call, path: &std::path::Path, limit: Duration) -> IdeResul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ide_core::event::ServerStatus;
     use ide_lsp::CheckedServer;
 
     fn server(status: ServerStatus, checked: bool, incomplete: bool) -> CheckedServer {
@@ -165,6 +168,11 @@ mod tests {
         assert_eq!(check(vec![server(ServerStatus::Missing, false, false)]), "serverUnavailable");
         assert_eq!(check(vec![server(ServerStatus::Ready, true, false)]), "checked");
         assert_eq!(check(vec![server(ServerStatus::Busy, true, true)]), "incomplete");
+        assert_eq!(
+            check(vec![server(ServerStatus::Ready, true, false), server(ServerStatus::Missing, false, false)]),
+            "checked",
+            "an optional server that is not installed"
+        );
         assert_eq!(
             check(vec![server(ServerStatus::Ready, true, false), server(ServerStatus::Crashed, false, false)]),
             "incomplete"

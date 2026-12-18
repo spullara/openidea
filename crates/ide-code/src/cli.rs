@@ -19,8 +19,11 @@ fn builtin() -> Vec<Tool> {
     tools.extend([
         crate::tools::check::check_files(),
         crate::tools::symbols::get_symbol_info(),
+        crate::tools::symbols::go_to_definition(),
         crate::tools::symbols::find_references(),
+        crate::tools::symbols::find_implementations(),
         crate::tools::symbols::get_call_hierarchy(),
+        crate::tools::symbols::get_type_hierarchy(),
     ]);
     tools.extend(crate::tools::edit::tools());
     tools.push(move_files());

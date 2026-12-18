@@ -121,6 +121,12 @@ If you don't find a suitable result, try again with include_external=true to sea
         "Whether to include SDK and library symbols. Disabled by default; if nothing suitable is found, try again \
 with include_external=true.",
     ))
+    .param(Param::optional(
+        "exact",
+        ParamType::Boolean,
+        "Only symbols named exactly q. The default is true for a plain identifier that names some symbol \
+(the result then says exact: true), else partial and fuzzy matches; set false to always get those.",
+    ))
     .param(Param::optional("limit", ParamType::Integer, SYMBOL_LIMIT_DESCRIPTION))
     .param(Param::optional("offset", ParamType::Integer, OFFSET))
     .param(Param::optional("context", ParamType::String, CONTEXT_DESCRIPTION))
@@ -202,6 +208,9 @@ struct SearchResult {
     next_offset: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     partial_result_reason: Option<&'static str>,
+    /// Only symbols named exactly as asked (`exact=false` also finds partial matches).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    exact: bool,
 }
 
 fn result_schema() -> Value {
@@ -729,7 +738,7 @@ async fn text_search(call: Call, is_regex: bool) -> IdeResult<Output> {
         files.iter().map(|(path, file)| (path.as_str(), file.path.0.as_path())).collect();
     fill_lines(&call, &mut items, |item| absolute.get(item.file_path.as_str()).map(|p| p.to_path_buf()), around).await;
     let partial_result_reason = timed_out.then_some(SEARCH_TIMEOUT_PARTIAL_RESULT_REASON);
-    Output::json(SearchResult { items, more, next_offset, partial_result_reason })
+    Output::json(SearchResult { items, more, next_offset, partial_result_reason, exact: false })
 }
 
 /// Byte offset of the start of every line in `text`.
@@ -897,7 +906,7 @@ async fn file_search(call: Call) -> IdeResult<Output> {
         paths.into_iter().map(|file_path| SearchItem { file_path, ..Default::default() }).collect();
     let next_offset = skip(page, &mut items, more);
     let partial_result_reason = timed_out.then_some(SEARCH_TIMEOUT_PARTIAL_RESULT_REASON);
-    Output::json(SearchResult { items, more, next_offset, partial_result_reason })
+    Output::json(SearchResult { items, more, next_offset, partial_result_reason, exact: false })
 }
 
 struct Walk {
@@ -976,10 +985,21 @@ async fn symbol_search(call: Call) -> IdeResult<Output> {
     let project = call.project().clone();
     let indexing_before = project.index.status().indexing;
     let pool = if scope.is_all() { limit + 1 } else { ((limit + 1) * SYMBOL_POOL_FACTOR).min(MAX_SYMBOL_POOL) };
+    // An identifier finds the symbols of that exact name, when there are any: partial matches
+    // of a name are mostly noise.
+    let identifier = q.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    let exact_only = call.flag("exact", identifier)?;
     let found = {
         let (project, q, within) = (project.clone(), q.clone(), scope.clone());
         blocking(move || {
-            Ok(if within.is_all() {
+            if exact_only {
+                let mut named = project.index.symbols_named(&q, None, MAX_SYMBOL_POOL);
+                named.retain(|s| within.matches_path(&s.path.0));
+                if !named.is_empty() {
+                    return Ok((named, true));
+                }
+            }
+            let fuzzy = if within.is_all() {
                 project.index.find_symbols(&q, ide_index::SymbolFilter::All, pool)
             } else {
                 // Filtered in the index: a pool cut before the filter could miss every match.
@@ -987,10 +1007,12 @@ async fn symbol_search(call: Call) -> IdeResult<Output> {
                     .index
                     .find_symbols_until(&q, ide_index::SymbolFilter::All, pool, &|p| within.matches_path(p), &|| false)
                     .unwrap_or_default()
-            })
+            };
+            Ok((fuzzy, false))
         })
         .await?
     };
+    let (found, exact) = found;
     let mut items: Vec<SearchItem> = found
         .into_iter()
         // By the path the other tools give: the index shows a root outside the project by its
@@ -1051,7 +1073,7 @@ async fn symbol_search(call: Call) -> IdeResult<Output> {
     } else {
         timed_out.then_some(SEARCH_TIMEOUT_PARTIAL_RESULT_REASON)
     };
-    Output::json(SearchResult { items, more, next_offset, partial_result_reason })
+    Output::json(SearchResult { items, more, next_offset, partial_result_reason, exact })
 }
 
 /// The language servers' workspace symbols, and whether `budget` ran out first; empty

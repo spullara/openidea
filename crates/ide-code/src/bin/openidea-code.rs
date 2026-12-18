@@ -21,11 +21,15 @@ const ALIASES: &[(&str, &str)] = &[
     ("symbol", "search_symbol"),
     ("files", "search_file"),
     ("info", "get_symbol_info"),
+    ("def", "go_to_definition"),
     ("refs", "find_references"),
+    ("impl", "find_implementations"),
     ("calls", "get_call_hierarchy"),
+    ("types", "get_type_hierarchy"),
     ("check", "check_files"),
     ("rename", "rename_refactoring"),
     ("move", "move_files"),
+    ("actions", "code_actions"),
     ("format", "reformat_file"),
     ("imports", "optimize_imports"),
     ("patch", "apply_patch"),
@@ -50,6 +54,8 @@ struct Options {
     no_daemon: bool,
     /// The tools' own output instead of the compact form.
     full: bool,
+    /// Lines of text instead of JSON, where the result lists things.
+    text: bool,
 }
 
 fn main() {
@@ -77,7 +83,7 @@ fn usage_error(message: impl Into<String>) -> Failure {
 }
 
 fn run(args: Vec<String>) -> Result<i32, Failure> {
-    let mut options = Options { project: None, pretty: false, no_daemon: false, full: false };
+    let mut options = Options { project: None, pretty: false, no_daemon: false, full: false, text: false };
     let mut rest = args.into_iter().peekable();
     while let Some(arg) = rest.peek() {
         match arg.as_str() {
@@ -99,6 +105,10 @@ fn run(args: Vec<String>) -> Result<i32, Failure> {
             }
             "--full" => {
                 options.full = true;
+                rest.next();
+            }
+            "--text" => {
+                options.text = true;
                 rest.next();
             }
             "-h" | "--help" => {
@@ -123,6 +133,7 @@ fn run(args: Vec<String>) -> Result<i32, Failure> {
             "--pretty" => options.pretty = true,
             "--no-daemon" => options.no_daemon = true,
             "--full" => options.full = true,
+            "--text" => options.text = true,
             _ => words.push(word),
         }
     }
@@ -212,8 +223,11 @@ usage:
 options:
   -C, --project <dir>   the project (default: the Git root above the current folder, or the folder)
   --pretty              indent JSON output
+  --text                one line per result (`path:line:column  ...`), like grep, where the
+                        result lists things; JSON otherwise
   --full                the tools' own JSON: absolute paths, start and end positions, nulls
-  --no-daemon           run in this process even when the project's daemon runs
+  --no-daemon           run in this process; without it the first call starts the project's
+                        daemon, which keeps the index and language servers warm
 
 tools:
 {tools}
@@ -458,10 +472,17 @@ fn execute(options: &Options, tool: &str, args: Value) -> Result<i32, Failure> {
     let root = project_root(options)?;
     let base = server_home();
     #[cfg(unix)]
-    if !options.no_daemon
-        && let Some(reply) = daemon_request(&base, &root, &json!({ "tool": tool, "args": args }))
-    {
-        return finish(reply, options, &root);
+    if !options.no_daemon {
+        let request = json!({ "tool": tool, "args": args });
+        if let Some(reply) = daemon_request(&base, &root, &request) {
+            return finish(reply, options, &root);
+        }
+        // The first call starts the daemon, so the next ones find the project warm.
+        if start_daemon(&base, &root, DEFAULT_IDLE_MINUTES).is_ok()
+            && let Some(reply) = daemon_request(&base, &root, &request)
+        {
+            return finish(reply, options, &root);
+        }
     }
     init_process(&base, "warn");
     let (home, languages) = open_home(&base)?;
@@ -497,7 +518,10 @@ fn finish(reply: Value, options: &Options, root: &Path) -> Result<i32, Failure> 
         match parsed {
             Some(value) if !options.full => {
                 let value = ide_code::compact::compact(value, root);
-                print_output(&serde_json::to_string(&value).unwrap_or_default(), options.pretty);
+                match ide_code::compact::text(&value).filter(|_| options.text) {
+                    Some(text) => println!("{text}"),
+                    None => print_output(&serde_json::to_string(&value).unwrap_or_default(), options.pretty),
+                }
             }
             _ => print_output(output, options.pretty),
         }
@@ -549,31 +573,9 @@ fn daemon(options: &Options, args: &[String]) -> Result<i32, Failure> {
                 println!("{}", json!({ "running": true, "project": root, "socket": socket }));
                 return Ok(0);
             }
-            let dir = socket.parent().expect("socket folder");
-            std::fs::create_dir_all(dir).map_err(|e| Failure::Tool(format!("{}: {e}", dir.display())))?;
-            let log = socket.with_extension("log");
-            let stderr = std::fs::File::create(&log).map_err(|e| Failure::Tool(format!("{}: {e}", log.display())))?;
-            let exe = std::env::current_exe().map_err(|e| Failure::Tool(e.to_string()))?;
-            use std::os::unix::process::CommandExt;
-            std::process::Command::new(exe)
-                .arg("__serve")
-                .arg(&root)
-                .arg(idle.to_string())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(stderr)
-                .process_group(0)
-                .spawn()
-                .map_err(|e| Failure::Tool(format!("cannot start the daemon: {e}")))?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-            while std::time::Instant::now() < deadline {
-                if running() {
-                    println!("{}", json!({ "running": true, "project": root, "socket": socket, "log": log }));
-                    return Ok(0);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            Err(Failure::Tool(format!("the daemon did not start; see {}", log.display())))
+            let log = start_daemon(&base, &root, idle)?;
+            println!("{}", json!({ "running": true, "project": root, "socket": socket, "log": log }));
+            Ok(0)
         }
         Some("stop") => {
             let stopped = daemon_request(&base, &root, &json!({ "stop": true })).is_some();
@@ -588,6 +590,36 @@ fn daemon(options: &Options, args: &[String]) -> Result<i32, Failure> {
     }
 }
 
+/// Starts the daemon of `root` and waits until it answers; its log's path.
+#[cfg(unix)]
+fn start_daemon(base: &Path, root: &Path, idle: u64) -> Result<PathBuf, Failure> {
+    let socket = cli::socket_path(&base.join("data"), root);
+    let dir = socket.parent().expect("socket folder");
+    std::fs::create_dir_all(dir).map_err(|e| Failure::Tool(format!("{}: {e}", dir.display())))?;
+    let log = socket.with_extension("log");
+    let stderr = std::fs::File::create(&log).map_err(|e| Failure::Tool(format!("{}: {e}", log.display())))?;
+    let exe = std::env::current_exe().map_err(|e| Failure::Tool(e.to_string()))?;
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(exe)
+        .arg("__serve")
+        .arg(root)
+        .arg(idle.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| Failure::Tool(format!("cannot start the daemon: {e}")))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        if daemon_request(base, root, &json!({ "ping": true })).is_some() {
+            return Ok(log);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err(Failure::Tool(format!("the daemon did not start; see {}", log.display())))
+}
+
 /// The daemon itself: `__serve <root> <idle-minutes>`, started by `daemon start`.
 #[cfg(unix)]
 fn serve(args: &[String]) -> Result<i32, Failure> {
@@ -598,6 +630,10 @@ fn serve(args: &[String]) -> Result<i32, Failure> {
     let root = PathBuf::from(root);
     let idle = std::time::Duration::from_secs(idle.parse::<u64>().unwrap_or(DEFAULT_IDLE_MINUTES).max(1) * 60);
     let base = server_home();
+    // Two first calls at once each start one; the later one leaves.
+    if daemon_request(&base, &root, &json!({ "ping": true })).is_some() {
+        return Ok(0);
+    }
     init_process(&base, "info");
     let (home, languages) = open_home(&base)?;
     runtime().block_on(async move {

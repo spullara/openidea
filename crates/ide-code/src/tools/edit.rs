@@ -5,6 +5,7 @@
 //! patched in place and remains unsaved. Other files are opened transiently,
 //! saved and closed. Saves record Local History like the IDE's own edits.
 
+mod actions;
 mod diff;
 mod format;
 mod patch;
@@ -26,6 +27,7 @@ pub fn tools() -> Vec<Tool> {
         format::reformat_file(),
         format::optimize_imports(),
         rename::rename_refactoring(),
+        actions::code_actions(),
     ]
 }
 

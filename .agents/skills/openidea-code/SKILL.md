@@ -1,6 +1,6 @@
 ---
 name: openidea-code
-description: Search and refactor a codebase with the OpenIDEA engine from the shell — text/regex/symbol/file search, symbol info, find references, call hierarchy, language-server diagnostics, semantic rename, file moves that update imports, reformat, optimize imports and patches. Use instead of grep + manual edits when you rename or move code, look for every usage of a symbol, or check files after an edit.
+description: Search and refactor a codebase with the OpenIDEA engine from the shell — text/regex/symbol/file search, go to definition, find references and implementations, call and type hierarchy, language-server diagnostics, semantic rename, extract method/variable/constant and other code actions, file moves that update imports, reformat, optimize imports and patches. Use instead of grep + manual edits when you rename, move or extract code, look for every usage or implementation of a symbol, or check files after an edit.
 ---
 
 # openidea-code
@@ -23,17 +23,12 @@ app. It opens the project, its index and its language servers in a headless back
 
    In this repository you can also build it: `cargo build -p ide-code --bin openidea-code`,
    then use `target/debug/openidea-code`.
-2. Start the project's daemon once per session. It keeps the index and the language servers warm,
-   so later calls take milliseconds instead of a cold start:
-
-   ```sh
-   openidea-code daemon start            # in the project, or: openidea-code -C <dir> daemon start
-   ```
-
-   Every call then goes to the daemon automatically. It exits after 30 idle minutes
-   (`--idle-minutes N`). `daemon status` and `daemon stop` do what they say. Without a daemon (or
-   with `--no-daemon`) each call opens the project in its own process, which is slow for
-   language-server tools and can return `incomplete` results.
+2. The first call in a project starts its daemon, which keeps the index and the language servers
+   warm, so later calls take milliseconds. It exits after 30 idle minutes. `daemon start
+   [--idle-minutes N]`, `daemon status` and `daemon stop` control it by hand. `--no-daemon` runs a
+   call in its own process: slow for language-server tools, and it can return `incomplete`
+   results. A language server needs some seconds after the daemon starts (jdtls about 15 s for a
+   mid-size Maven project): run `check` on a file first, which waits until the servers answer.
 3. Language servers come from `~/.openidea` (`OPENIDEA_SERVER_HOME`), shared with
    `openidea-server` and remote development. If a tool reports `serverUnavailable` or `missing`,
    the language server is not installed: tell the user, and use a build or compiler meanwhile.
@@ -46,13 +41,17 @@ The project is `-C <dir>`, else the Git root above the current folder. Paths are
 | --------- | --------------------- | ----------------------------------------------------------------- |
 | `text`    | `search_text`         | find a substring                                                  |
 | `regex`   | `search_regex`        | find a Rust-syntax regex (`(?i)` ignores case)                    |
-| `symbol`  | `search_symbol`       | find classes, functions, fields by name fragment                  |
+| `symbol`  | `search_symbol`       | find classes, functions, fields by name (exact, else fuzzy)       |
 | `files`   | `search_file`         | find files by glob                                                |
 | `info`    | `get_symbol_info`     | hover docs, signature and declaration at a position               |
-| `refs`    | `find_references`     | every usage of the symbol at a position                           |
+| `def`     | `go_to_definition`    | where the symbol at a position is defined (`--kind type`)         |
+| `refs`    | `find_references`     | every usage of the symbol at a position (`--line-text`)           |
+| `impl`    | `find_implementations`| implementations of an interface/abstract type or method           |
 | `calls`   | `get_call_hierarchy`  | callers (`--direction incoming`) or callees (`outgoing`)          |
+| `types`   | `get_type_hierarchy`  | subtypes (default) or supertypes (`--direction supertypes`)       |
 | `check`   | `check_files`         | fresh language-server diagnostics for files                       |
 | `rename`  | `rename_refactoring`  | rename a symbol and all its references (edits)                    |
+| `actions` | `code_actions`        | list/apply extract method, variable, constant, field, inline, quick fixes (edits) |
 | `move`    | `move_files`          | move/rename files or folders and update imports (edits)           |
 | `format`  | `reformat_file`       | reformat files; prints the diff (edits)                           |
 | `imports` | `optimize_imports`    | remove unused and sort imports; prints the diff (edits)           |
@@ -76,7 +75,10 @@ The project is `-C <dir>`, else the Git root above the current folder. Paths are
 - Output is compact JSON (or text) on stdout. A position is `"at": "path:line:column"`,
   relative to the project and in the form the commands take, so pass it straight to `refs`,
   `info`, `calls` or `rename`. `text` is the matched line (a long one cut around the match).
-  `--full` prints the tools' own JSON; `--pretty` indents. Errors go to stderr with
+  `--text` prints one line per result instead, `path:line:column  name  text`, like `grep -n`,
+  with a last `# total=… more=… nextOffset=…` line; it is the cheapest form for lists. For
+  results that list nothing, `--text` prints JSON. `--full` prints the tools' own JSON;
+  `--pretty` indents. Errors go to stderr with
   exit code 1 (2 for a bad command line). A result with `ok: false` (a refused rename, with
   `candidates`, `conflicts` or an `error.hint`) is printed on stdout and also exits 1.
 
@@ -85,10 +87,18 @@ The project is `-C <dir>`, else the Git root above the current folder. Paths are
 **Find a symbol, then its usages**
 
 ```sh
-openidea-code symbol UserService --limit 5
-openidea-code refs src/main/java/app/UserService.java:12:14 --paths 'src/**'
-openidea-code calls src/lib.rs:40:8 --direction outgoing
+openidea-code symbol UserService --text           # exact name; --no-exact for fragments
+openidea-code refs src/main/java/app/UserService.java:12:14 --paths 'src/**' --line-text --text
+openidea-code impl src/main/java/app/Store.java:20:10 --text    # who implements this method
+openidea-code types src/main/java/app/Store.java:5:18 --text    # who implements this interface
+openidea-code def src/app/Main.java:88:22 --text                 # jump from a call to its declaration
+openidea-code calls src/lib.rs:40:8 --direction outgoing --text  # project callees; --include-external for all
 ```
+
+`symbol` with a plain identifier returns only symbols of exactly that name (`exact=true` in the
+result) when there are any; otherwise, or with `--no-exact`, partial and fuzzy matches. `calls`
+shows 3 call sites per item (`--call-sites N`) and leaves library functions out
+(`externalOmitted` counts them).
 
 **Rename safely** — preview, read `affects` and `conflicts`, then apply. Point at the symbol with
 a position (or `--context-snippet '<unique fragment>'`). Read `applied`: it is the only success
@@ -97,6 +107,17 @@ signal. On `candidates`, repeat the same call with `--target-index N`.
 ```sh
 openidea-code rename src/lib.rs:40:8 parse_config load_config --preview
 openidea-code rename src/lib.rs:40:8 parse_config load_config
+```
+
+**Extract code** — select it with a start and an end (exclusive), list what the server offers,
+then apply one by number or title. `--name` names the new method, variable, field or constant
+(through `rename`, with its checks); `--preview` prints the diff and changes nothing.
+
+```sh
+openidea-code actions src/app/Cart.java:42:20 --end-line 42 --end-column 51 --text
+openidea-code actions src/app/Cart.java:42:20 --end-line 42 --end-column 51 \
+  --apply "Extract to method" --name taxFor --text
+openidea-code actions src/app/Cart.java:42:20 --kind quickfix --text    # fixes for an error there
 ```
 
 **Move a file and fix imports**
@@ -122,6 +143,10 @@ openidea-code check src/app.ts src/time/date.ts --no-errors-only
 - Read `incomplete` / `status` fields. When analysis is still running, call again; do not
   report partial results as complete.
 - Run `check` on the files you changed before you report the work as done.
+- Prefer `actions` (extract, inline, introduce parameter) over hand edits for those refactorings:
+  the server computes the parameters, the return value and every replaced occurrence.
+- For "who implements / overrides this", use `impl` or `types`, not a text search for the name:
+  they skip unrelated classes with a method of the same name.
 - `rename` refuses a new name that a declaration beside the symbol already has (same class,
   module or file; overloads with other parameters are allowed), and for a method, one that a
   project supertype or subtype declares with the same parameters (it would override or be
